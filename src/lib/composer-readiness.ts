@@ -26,7 +26,7 @@ const composerMarker = (panelType: TPanelType | undefined): string | null => (pa
   ? '›'
   : panelType === 'claude-code'
     ? '❯'
-    : panelType === 'grok-cli'
+    : panelType === 'grok-cli' || panelType === 'agy-cli'
       ? '[›❯>]'
       : null);
 
@@ -38,6 +38,12 @@ export const hasEmptyAgentComposer = (panelType: TPanelType | undefined, content
   for (let index = composerLines.length - 1; index >= 0; index -= 1) {
     const match = composerLines[index].match(composerPattern);
     if (!match) continue;
+    if (panelType === 'agy-cli') {
+      const framed = index > 0
+        && COMPOSER_RULE.test(composerLines[index - 1])
+        && composerLines.slice(index + 1).some((line) => COMPOSER_RULE.test(line));
+      if (!framed) continue;
+    }
     return (match[1] ?? '').trim() === '';
   }
   return false;

@@ -44,8 +44,8 @@ export const checkAgentAvailabilityForPanelType = async (
     // Grok Build refuses to open a session without a signed-in token, so
     // launching one would drop the user into an error screen inside the pane.
     // A login the agent side could not read is unknown: read-failed, never "not logged in" (S5b2-2d).
-    if (provider.id === 'grok' && status.loggedIn === null) return readFailed(status.unread?.code ?? 'unreadable');
-    if (provider.id === 'grok' && status.loggedIn === false) {
+    if ((provider.id === 'grok' || provider.id === 'agy') && status.loggedIn === null) return readFailed(status.unread?.code ?? 'unreadable');
+    if ((provider.id === 'grok' || provider.id === 'agy') && status.loggedIn === false) {
       return {
         ok: false,
         status: 409,

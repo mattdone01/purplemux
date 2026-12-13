@@ -1,6 +1,7 @@
 import { getStatusManager } from '@/lib/status-manager';
 import { buildClaudeFlags, buildRemoteClaudeLaunch, claudeCommand } from '@/lib/claude-command';
 import { grokProvider } from '@/lib/providers/grok';
+import { agyProvider } from '@/lib/providers/agy';
 import { agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import { clearRemoteResumeRecord } from '@/lib/remote-resume-record';
 import {
@@ -75,6 +76,7 @@ export const buildFreshLaunchCommand = async (workspaceId: string, tab: IAgentLa
   }
   // The catch-all used to be codex, which launched codex inside a grok tab.
   if (tab.panelType === 'grok-cli') return grokProvider.buildLaunchCommand({ workspaceId, model, effort });
+  if (tab.panelType === 'agy-cli') return agyProvider.buildLaunchCommand({ workspaceId, model, effort });
   return undefined;
 };
 

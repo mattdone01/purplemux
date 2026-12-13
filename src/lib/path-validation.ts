@@ -23,6 +23,7 @@ const transcriptDirs = () => {
     claudeProjects: path.join(agent, '.claude', 'projects'),
     codexSessions: path.join(agent, '.codex', 'sessions'),
     grokSessions: path.join(agent, '.grok', 'sessions'),
+    agyBrain: path.join(agent, '.gemini', 'antigravity-cli', 'brain'),
     workspaces: path.join(agent, '.purplemux', 'workspaces'),
     // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
     remote: remoteCopiesDir(),
@@ -54,7 +55,7 @@ const underRemoteCopies = (resolved: string): boolean => {
 /** The agent roots a transcript lies under (the remote copies are the server's own). */
 const agentTranscriptRoots = (): string[] => {
   const dirs = transcriptDirs();
-  return [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions];
+  return [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions, dirs.agyBrain];
 };
 
 /**
@@ -95,6 +96,13 @@ export const isCodexJsonlPath = (filePath: string): boolean => {
   return underRoot(resolved, transcriptDirs().codexSessions) && resolved.endsWith('.jsonl');
 };
 
+export const isAgyJsonlPath = (filePath: string): boolean => {
+  const resolved = path.resolve(filePath);
+  const base = path.basename(resolved);
+  return (base === 'transcript.jsonl' || base === 'transcript_full.jsonl')
+    && underRoot(resolved, transcriptDirs().agyBrain);
+};
+
 export const isAllowedJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
   if (!resolved.endsWith('.jsonl')) return false;
@@ -105,7 +113,8 @@ export const isAllowedJsonlPath = (filePath: string): boolean => {
     underRoot(resolved, dirs.codexSessions) ||
     isWorkspaceClaudeJsonlPath(resolved) ||
     underRoot(resolved, dirs.grokSessions) ||
-    isWorkspaceGrokJsonlPath(resolved)
+    isWorkspaceGrokJsonlPath(resolved) ||
+    isAgyJsonlPath(resolved)
   );
 };
 
@@ -143,7 +152,7 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
   // reads with its own files.
   const fixed = underRemoteCopies(resolved)
     ? dirs.remote
-    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions].find((root) => underRoot(resolved, root));
+    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions, dirs.agyBrain].find((root) => underRoot(resolved, root));
   if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
@@ -270,6 +279,43 @@ export interface IAgentFileReadOptions {
  * strictly inside the root's real path, with the limits of `agentFileReadRule`.
  */
 export const agentTreeReadRule = (root: string): IAgentReadRule => ({ root: path.resolve(root), ...agentReadLimits() });
+
+/**
+ * Like `agentTreeReadRule`, and in a single-user install also exempts an admin-configured root strictly inside
+ * `serverStateDir()` (such as `~/.purplemux/party-records`) once the agent side confirms every directory segment below
+ * `serverStateDir()` down to `root` is a real directory, never a symbolic link (mirroring `uploadSource` and
+ * `handoff-path.ts` `exemptSeats`).
+ */
+export const agentTreeReadRuleFor = async (
+  root: string,
+  io: Pick<IAgentFiles, 'stat'>,
+): Promise<IAgentReadRule> => {
+  const resolvedRoot = path.resolve(root);
+  const limits = agentReadLimits();
+  if (agentUser() === undefined) {
+    const state = path.resolve(serverStateDir());
+    if (resolvedRoot !== state && resolvedRoot.startsWith(state + path.sep)) {
+      let current = state;
+      let allDirs = true;
+      for (const part of path.relative(state, resolvedRoot).split(path.sep)) {
+        current = path.join(/* turbopackIgnore: true */ current, part);
+        const st = await io.stat(current, { follow: false }).catch(() => null);
+        if (!st || st.kind !== 'dir') {
+          allDirs = false;
+          break;
+        }
+      }
+      if (allDirs) {
+        return {
+          root: resolvedRoot,
+          denied: limits.denied,
+          allowed: [...(limits.allowed ?? []), resolvedRoot],
+        };
+      }
+    }
+  }
+  return { root: resolvedRoot, ...limits };
+};
 
 /**
  * The source that reads one agent-home file that is not a transcript (S5b2-2c), through the agent side's tail under

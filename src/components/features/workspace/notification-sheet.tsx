@@ -37,6 +37,7 @@ import { findPane } from '@/lib/layout-tree';
 import type { ITabState } from '@/hooks/use-tab-store';
 import type { ICurrentAction, IOrchestrationNudge } from '@/types/status';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import { toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import type { ISessionHistoryEntry, TSessionHistoryProvider } from '@/types/session-history';
 import { stripMarkdown } from '@/lib/strip-markdown';
@@ -201,6 +202,7 @@ const PROVIDER_BADGE: Record<TSessionHistoryProvider, { Icon: typeof ClaudeCodeI
   claude: { Icon: ClaudeCodeIcon, label: 'Claude' },
   codex: { Icon: OpenAIIcon, label: 'Codex' },
   grok: { Icon: GrokIcon, label: 'Grok' },
+  agy: { Icon: AgyIcon, label: 'Antigravity' },
 };
 
 const ProviderBadge = ({ providerId }: { providerId: TSessionHistoryProvider }) => {

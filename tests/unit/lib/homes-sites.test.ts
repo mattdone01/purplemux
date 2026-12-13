@@ -80,6 +80,7 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   // A pane's Node compile cache, on disk in the agents' home (later_tab_node_compile_cache).
   'src/lib/shell-env.ts': AGENT,
   'src/lib/providers/grok/paths.ts': AGENT,
+  'src/lib/providers/agy/paths.ts': AGENT,
   'src/lib/providers/codex/index.ts': AGENT,
   'src/lib/codex-session-list.ts': AGENT,
   'src/lib/session-list.ts': AGENT,

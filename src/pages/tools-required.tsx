@@ -9,6 +9,7 @@ import AppLogo from '@/components/layout/app-logo';
 import InstallDialog from '@/components/features/login/install-dialog';
 import CodexInstallGuideDialog from '@/components/features/login/codex-install-guide-dialog';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import { useRuntimePreflight } from '@/hooks/use-runtime-preflight';
 import { isRuntimeOk } from '@/types/preflight';
@@ -137,6 +138,23 @@ const ToolsRequiredPage = () => {
                     )}
                     {!status.grok.installed && (
                       <span className="text-xs text-muted-foreground">({t('grokOptional')})</span>
+                    )}
+                  </div>
+                )}
+                {status && (
+                  <div className="flex items-center gap-2 text-sm">
+                    {status.agy.installed ? (
+                      <Check className="h-4 w-4 shrink-0 text-positive" />
+                    ) : (
+                      <Circle className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    )}
+                    <AgyIcon className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span className="text-muted-foreground">{t('agyLabel')}</span>
+                    {status.agy.installed && status.agy.version && (
+                      <span className="text-xs text-muted-foreground">({status.agy.version})</span>
+                    )}
+                    {!status.agy.installed && (
+                      <span className="text-xs text-muted-foreground">({t('agyOptional')})</span>
                     )}
                   </div>
                 )}

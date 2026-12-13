@@ -428,6 +428,28 @@ export class NotesService {
         authorizedAt: now,
       };
     }
+    if (caller.verified && caller.workspaceId && caller.tabId && to.role === 'advisor') {
+      return {
+        mode: 'coordinator',
+        sender: { workspaceId: caller.workspaceId, tabId: caller.tabId },
+        authorizedAt: now,
+      };
+    }
+    if (caller.verified && caller.workspaceId && caller.tabId && this.deps.roles) {
+      const advisorHolder = await r.roleHolder('advisor', null).catch(() => null);
+      if (
+        advisorHolder
+        && !('status' in advisorHolder)
+        && advisorHolder.workspaceId === caller.workspaceId
+        && advisorHolder.tabId === caller.tabId
+      ) {
+        return {
+          mode: 'coordinator',
+          sender: { workspaceId: caller.workspaceId, tabId: caller.tabId },
+          authorizedAt: now,
+        };
+      }
+    }
     if (caller.workspaceId && targetWorkspaceId === caller.workspaceId) {
       return { mode: 'local', sender: { workspaceId: caller.workspaceId, tabId: caller.tabId }, authorizedAt: now };
     }
@@ -882,6 +904,7 @@ export class NotesService {
 
   private ticking: Promise<void> | null = null;
   private again: string | undefined | null = null;
+  private lastPruneAt: number | null = null;
 
   /**
    * Every note once: route, re-route, remind, expire, prune. `onlyEpic` limits routing to one epic.
@@ -913,7 +936,8 @@ export class NotesService {
   private async tickOnce(onlyEpic?: string): Promise<void> {
     const now = this.deps.now();
     const r = this.reads();
-    await this.withOperation(() => this.deps.mutate(async (state) => {
+    const pruneDue = this.lastPruneAt === null || Math.abs(now - this.lastPruneAt) >= NOTE_PRUNE_INTERVAL_MS;
+    const pruned = await this.withOperation(() => this.deps.mutate(async (state) => {
       let next = state;
       for (const note of state.notes) {
         if (onlyEpic !== undefined && note.to.epic !== onlyEpic) continue;
@@ -927,9 +951,11 @@ export class NotesService {
         }
         if (advanced !== note) next = replaceNote(next, advanced);
       }
-      next = prune(next, now);
-      return { state: next, value: undefined };
+      const shouldPrune = pruneDue || next !== state;
+      if (shouldPrune) next = prune(next, now);
+      return { state: next, value: shouldPrune };
     }));
+    if (pruned) this.lastPruneAt = now;
   }
 
   /** One finite boot pass. Runtime periodic/coalesced ticks are armed only after this resolves. */
@@ -1679,6 +1705,8 @@ export class NotesService {
 // ─── the server's instance ────────────────────────────────────────────────
 
 export const NOTES_TICK_MS = 15_000;
+/** Batch 14-day acked/expired note pruning so quiet 15s ticks do not rewrite notes.json one aged note at a time. */
+export const NOTE_PRUNE_INTERVAL_MS = 15 * 60_000;
 
 const defaultDeps = async (): Promise<INotesDeps> => {
   const [leaseStore, leaseHttp, workspaceStore, tabLifecycle, inboxStore, mappingLock, grantStore, coordinationAudit, coordinatorWindow, fleetConfig] = await Promise.all([

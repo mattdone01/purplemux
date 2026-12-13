@@ -330,7 +330,7 @@ export const buildSpendView = (input: ISpendModelInput): ISpendView => {
       unattributedReasons: [...reasons.values()].map(toRow).sort((a, b) => REASON_ORDER.indexOf(a.key) - REASON_ORDER.indexOf(b.key)),
       phaseBasis: { slotMs: SPEND_SLOT_MS, ledgerHorizon: scoped?.horizon ?? null, ledgerReadable: input.ledgerUnreadable !== true },
     } : {}),
-    dayBasis: { claude: 'message', codex: 'session-start', grok: 'session-start' },
+    dayBasis: { claude: 'message', codex: 'session-start', grok: 'session-start', agy: 'session-start' },
     index: input.index,
   };
 };

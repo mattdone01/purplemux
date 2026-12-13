@@ -30,6 +30,8 @@ import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
+import { AGY_PROVIDER_ID } from '@/lib/providers/agy';
+import { resolveAgyJsonlPath } from '@/lib/providers/agy/session-detection';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { runtimeHandleFor, runtimeProviderId } from '@/lib/agent-runtime-handle';
 import { findCodexSessionById, findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
@@ -63,6 +65,7 @@ import {
 import { NudgeDeduper } from '@/lib/nudge-dedupe';
 import { readWatches } from '@/lib/watch-store';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
+import { ADVISOR_ROLE_KEY } from '@/lib/mission-owner-gate';
 import { enqueueNotice, onInboxHeld, withdrawNotice } from '@/lib/inbox-store';
 import type { IInboxItem } from '@/types/inbox';
 import { getLivenessManager } from '@/lib/liveness-manager';
@@ -134,7 +137,7 @@ import {
 } from '@/lib/needs-decision-opener';
 
 const toAlertProvider = (providerId: string | undefined): TAlertProviderId =>
-  providerId === 'codex' || providerId === 'grok' ? providerId : 'claude';
+  providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : 'claude';
 
 /** Thrown inside a poll that a newer one superseded: it stops there and writes nothing more (review r3 C3). */
 class PollSuperseded extends Error {
@@ -152,7 +155,7 @@ interface IRemotePaneRead {
 }
 
 const remoteProofName = (providerId: string): TRemoteProofWant | null =>
-  providerId === 'claude' || providerId === 'codex' || providerId === 'grok' ? providerId : null;
+  providerId === 'claude' || providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : null;
 
 /**
  * The proof cache key: a new session, pane, foreground command or agent launch proves again. The launch stamp
@@ -264,6 +267,22 @@ const UNKNOWN_COUNT_REREAD_MS = 60 * 1000;
 const UNKNOWN_COUNT_FALLBACK_MS = 15 * 60 * 1000;
 const UNKNOWN_COUNT_STUCK_DETAIL = 'It ended its turn with no end line, and its count of open background tasks could not be read.';
 
+const IDLE_NUDGE_IGNORE_CONFIG_KEY = 'watchdog.idle-no-end-line.ignore';
+
+/** Tabs registered as peer advisor or listed in `watchdog.idle-no-end-line.ignore` skip `idle-no-end-line` nudges. */
+const isIdleNudgeExempt = (
+  workspaceId: string,
+  tabId: string,
+  fleet: Awaited<ReturnType<typeof readFleetConfig>> | null,
+): boolean => {
+  if (!fleet) return false;
+  const seat = `${workspaceId}/${tabId}`;
+  if (valueOf(fleet, ADVISOR_ROLE_KEY)?.value?.trim() === seat) return true;
+  const raw = valueOf(fleet, IDLE_NUDGE_IGNORE_CONFIG_KEY)?.value?.trim();
+  if (!raw) return false;
+  return raw.split(/[\s,]+/).some((token) => token === seat || token === tabId);
+};
+
 /** The tab is busy on a WAITING stop whose only reason is a background count that could not be read. */
 const waitsOnUnknownCount = (entry: ITabStatusEntry): boolean => {
   const record = entry.turnEnd;
@@ -312,7 +331,7 @@ const ORPHAN_LINE_NAMES = 5;
 export const READINESS_PROBE_AFTER_MS = 8_000;
 // Claude only. grok-cli joins once a real grok pane is pinned as a fixture
 // (story 30 F8): its `[›❯>]` marker also matches a bare `>` line.
-const PANE_PROBE_PANELS: ReadonlySet<TPanelType> = new Set<TPanelType>(['claude-code']);
+const PANE_PROBE_PANELS: ReadonlySet<TPanelType> = new Set<TPanelType>(['claude-code', 'agy-cli']);
 /**
  * A persisted state as a restart reads it: `busy` is unknown until a hook speaks, and `startup-prompt` (runtime
  * only, D14) is `inactive` until the pane probe reads the dialog again.
@@ -1241,6 +1260,7 @@ export class StatusManager {
         try {
           if (provider.id === CODEX_PROVIDER_ID) storeJsonlPath = (await findCodexSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
           else if (provider.id === GROK_PROVIDER_ID) storeJsonlPath = (await findGrokSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+          else if (provider.id === AGY_PROVIDER_ID) storeJsonlPath = await resolveAgyJsonlPath(persistedSessionId);
         } catch {
           return unknown; // a store the agent side could not read: the known transcript stays
         }
@@ -3817,19 +3837,28 @@ export class StatusManager {
       if (this.isRetired(tabId)) continue;
       if (waitsOnUnknownCount(entry)) await this.recheckUnknownCount(tabId, entry, now);
       if (idleNudgeDue(entry.turnEnd, entry.lastEvent, entry.cliState, idleMs, now)) {
-        await this.fireIdleNudge(tabId, entry, now);
+        await this.fireIdleNudge(tabId, entry, now, fleet);
       } else if (longWaitDue(entry.turnEnd, entry.lastEvent, entry.cliState, waitMs, now)) {
         await this.fireLongWait(tabId, entry, now);
       }
     }
   }
 
-  private async fireIdleNudge(tabId: string, entry: ITabStatusEntry, now: number): Promise<void> {
+  private async fireIdleNudge(
+    tabId: string,
+    entry: ITabStatusEntry,
+    now: number,
+    fleet: Awaited<ReturnType<typeof readFleetConfig>> | null,
+  ): Promise<void> {
     const record = entry.turnEnd!;
     const seq = record.seq!;
     // Marked before any await: a concurrent pass cannot send it twice.
     entry.turnEnd = { ...record, idleNudgeSentSeq: seq };
     this.persistTurnEnd(entry);
+    if (isIdleNudgeExempt(entry.workspaceId, tabId, fleet)) {
+      hookLog.debug({ tabId, workspaceId: entry.workspaceId }, 'idle nudge skipped: tab is exempt from idle-no-end-line');
+      return;
+    }
     const jobs = await this.liveRegisteredJobs(tabId);
     const watches = await this.armedWatches(entry.workspaceId, tabId);
     if (this.tabs.get(tabId) !== entry || entry.lastEvent?.seq !== seq || this.isRetired(tabId)) return;
@@ -4530,14 +4559,17 @@ export class StatusManager {
       && (decision.target !== undefined || await this.hasEscalationTarget(tabId, entry));
     if (this.tabs.get(tabId) !== entry || entry.lastEvent?.name !== 'stop' || entry.lastEvent.seq !== stopSeq) return;
     // A tab already ready-for-review that ends on the same marker again sends no second nudge: the repeat filter.
-    const repeat = entry.cliState === 'ready-for-review' && previous?.kind === 'turn-marker' && turnEnd.kind === 'turn-marker'
-      && previous.marker?.join('\n') === turnEnd.lines.join('\n');
+    // An identical consecutive BLOCKED marker across turns (e.g. a human-blocked worker woken by a note and ending on
+    // the same BLOCKED line again) also sends no duplicate nudge until its turn end changes.
+    const repeat = previous?.kind === 'turn-marker' && turnEnd.kind === 'turn-marker'
+      && previous.marker?.join('\n') === turnEnd.lines.join('\n')
+      && (entry.cliState === 'ready-for-review' || lastTurnMarker(turnEnd.lines) === 'BLOCKED');
     const sent = repeat ? null : nudge;
     // The note reached a tab only if the nudge that survives the repeat filter goes out to a target (review r1,
     // finding 4; #521): a held-back repeat carries no note, so the asker hears it itself.
     const askerHeard = toTarget && sent !== null;
     if (entry.cliState !== 'ready-for-review') {
-      this.applyCliState(tabId, entry, 'ready-for-review', { nudge });
+      this.applyCliState(tabId, entry, 'ready-for-review', { nudge: sent });
       this.persistToLayout(entry);
     } else if (sent) {
       this.nudgeOrchestrator(tabId, entry, sent.kind, sent.detail, undefined, decision.target).catch((err) => {
@@ -5321,6 +5353,8 @@ export class StatusManager {
         if (tab && tabProvider && tabSessionId) {
           if (tabProvider.id === GROK_PROVIDER_ID) {
             jsonlPath = await resolveGrokJsonlPath(tabSessionId);
+          } else if (tabProvider.id === AGY_PROVIDER_ID) {
+            jsonlPath = await resolveAgyJsonlPath(tabSessionId);
           } else if (tabProvider.id === CODEX_PROVIDER_ID) {
             jsonlPath = (await findCodexSessionById(tabSessionId))?.jsonlPath ?? null;
           } else {

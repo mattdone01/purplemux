@@ -5,6 +5,7 @@ import Spinner from '@/components/ui/spinner';
 import ClaudeCodeIcon from '@/components/icons/claude-code-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import {
   Dialog,
   DialogContent,
@@ -28,6 +29,7 @@ const MobileNewTabDialog = ({ open, onOpenChange, onCreateTab }: IMobileNewTabDi
     { key: 'claude', type: 'claude-code' as const, icon: <ClaudeCodeIcon className="h-5 w-5" />, label: tt('claudeNewConversation'), startCommand: 'claude-new' as const },
     { key: 'codex', type: 'codex-cli' as const, icon: <OpenAIIcon className="h-5 w-5" />, label: tt('codexNewConversation'), startCommand: 'codex-new' as const },
     { key: 'grok', type: 'grok-cli' as const, icon: <GrokIcon className="h-5 w-5" />, label: tt('grokNewConversation'), startCommand: 'grok-new' as const },
+    { key: 'agy', type: 'agy-cli' as const, icon: <AgyIcon className="h-5 w-5" />, label: tt('agyNewConversation'), startCommand: 'agy-new' as const },
     { key: 'agent-sessions', type: 'agent-sessions' as const, icon: <History className="h-5 w-5 text-muted-foreground" />, label: tt('sessionList') },
     { key: 'terminal', type: 'terminal' as const, icon: <Terminal className="h-5 w-5 text-muted-foreground" />, label: 'Terminal' },
   ] as const;

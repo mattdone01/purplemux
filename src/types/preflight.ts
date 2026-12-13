@@ -9,6 +9,7 @@ export interface ICodexStatus extends IToolStatus {
 
 /** grok reports the same shape as codex; aliased so the provider reads naturally. */
 export type IGrokStatus = ICodexStatus;
+export type IAgyStatus = ICodexStatus;
 
 /**
  * A preflight check the agent side could not read (S5b2-2d; the 2d-4 consult ruling): which check, and its code. Its
@@ -43,6 +44,7 @@ export interface IRuntimePreflightResult {
   claude: IAgentRuntimeToolStatus;
   codex: IAgentRuntimeToolStatus;
   grok: IAgentRuntimeToolStatus;
+  agy: IAgentRuntimeToolStatus;
 }
 
 export const isRuntimeOk = (status: IRuntimePreflightResult): boolean =>

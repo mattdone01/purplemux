@@ -6,6 +6,8 @@ import { parseGrokContent } from '@/lib/session-parser-grok';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import { transcriptSource } from '@/lib/path-validation';
 import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
+import { parseAgyContent, parseAgyContentHydrated } from '@/lib/session-parser-agy';
+import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import type { TSessionProvider } from '@/lib/session-resolver';
 import type { ITimelineEntry } from '@/types/timeline';
 
@@ -58,6 +60,7 @@ interface IHistoryStores {
   __ptHistoryIndex?: Map<string, ISnapshot>;
   __ptCodexHistoryState?: Map<string, ISnapshot>;
   __ptGrokHistoryState?: Map<string, ISnapshot>;
+  __ptAgyHistoryState?: Map<string, ISnapshot>;
   __ptHistoryRevisions?: Map<string, IRevisionState>;
 }
 
@@ -65,16 +68,19 @@ const g = globalThis as unknown as IHistoryStores;
 if (!g.__ptHistoryIndex) g.__ptHistoryIndex = new Map();
 if (!g.__ptCodexHistoryState) g.__ptCodexHistoryState = new Map();
 if (!g.__ptGrokHistoryState) g.__ptGrokHistoryState = new Map();
+if (!g.__ptAgyHistoryState) g.__ptAgyHistoryState = new Map();
 if (!g.__ptHistoryRevisions) g.__ptHistoryRevisions = new Map();
 
 const claudeSnapshots = g.__ptHistoryIndex;
 const codexSnapshots = g.__ptCodexHistoryState;
 const grokSnapshots = g.__ptGrokHistoryState;
+const agySnapshots = g.__ptAgyHistoryState;
 const revisions = g.__ptHistoryRevisions;
 
 const snapshotStore = (provider: TSessionProvider): Map<string, ISnapshot> => {
   if (provider === 'codex') return codexSnapshots;
   if (provider === 'grok') return grokSnapshots;
+  if (provider === 'agy') return agySnapshots;
   return claudeSnapshots;
 };
 
@@ -149,6 +155,7 @@ const parseEntries = (
 ): ITimelineEntry[] => {
   if (provider === 'codex') return parseCodexContent(content, byteBase, codexSessionIdFromJsonlPath(jsonlPath));
   if (provider === 'grok') return parseGrokContent(content, grokSessionIdFromJsonlPath(jsonlPath) ?? '');
+  if (provider === 'agy') return parseAgyContent(content, agySessionIdFromJsonlPath(jsonlPath) ?? '');
   return parseJsonlContent(content, byteBase);
 };
 
@@ -170,10 +177,13 @@ const readSnapshot = async (
   if (cached && cached.fingerprint === fingerprint) return cached;
 
   const content = await transcriptText(source);
+  const entries = provider === 'agy'
+    ? await parseAgyContentHydrated(content, source)
+    : parseEntries(content, 0, provider, jsonlPath);
   const snapshot: ISnapshot = {
     fingerprint,
     revision,
-    entries: parseEntries(content, 0, provider, jsonlPath),
+    entries,
   };
   store.set(jsonlPath, snapshot);
   evict(store);
@@ -289,7 +299,7 @@ export const readHistoryPage = async ({
   // grok numbers entries by update ordinal rather than by byte offset, so a
   // window cannot be numbered without the lines before it: it always takes the
   // whole-file path. The snapshot cache still bounds what stays resident.
-  if (size <= MAX_FULL_PARSE_BYTES || provider === 'grok') {
+  if (size <= MAX_FULL_PARSE_BYTES || provider === 'grok' || provider === 'agy') {
     const { entries: all } = await readSnapshot(source, provider, revision, fingerprint);
     const start = all.findIndex((entry) => seqOf(entry) > afterSeq);
     candidates = start === -1 ? [] : all.slice(start);
@@ -332,7 +342,7 @@ export const readLastSeq = async (
 
     // grok's seq is an ordinal, so a tail window would number entries from the
     // wrong base; the whole file is parsed instead.
-    if (provider === 'grok') {
+    if (provider === 'grok' || provider === 'agy') {
       const entries = parseEntries(await transcriptText(source), 0, provider, jsonlPath);
       return entries.reduce((max, entry) => Math.max(max, seqOf(entry)), -1);
     }

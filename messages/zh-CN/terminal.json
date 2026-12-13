@@ -177,5 +177,11 @@
   "programClipboardBlocked": "窗格中的程序请求复制文本，已阻止。如需每次询问，请在 设置 › 终端 › 程序的剪贴板请求 中开启。",
   "programClipboardTooLarge": "程序请求复制超过 {max, number} 个字符的文本，已阻止。",
   "programClipboardFailed": "无法复制到剪贴板",
-  "copySelectionMismatch": "未复制：复制的文本与屏幕上的选择不一致。"
+  "copySelectionMismatch": "未复制：复制的文本与屏幕上的选择不一致。",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

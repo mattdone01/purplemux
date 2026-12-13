@@ -18,17 +18,30 @@ const UNKNOWN_CLIENT: ISessionClient = { remoteAddr: null, userAgent: null, devi
 
 const getSecret = () => new TextEncoder().encode(authSessionSecret() ?? undefined);
 
-const signGrant = async ({ jti, iatS, expS }: ISessionGrant): Promise<string> =>
-  new SignJWT({ sub: SESSION_SUBJECT })
+const signGrant = async ({ jti, iatS, expS }: ISessionGrant, operator?: string): Promise<string> => {
+  const trimmedOperator = typeof operator === 'string' && operator.trim() ? operator.trim() : undefined;
+  return new SignJWT({
+    sub: SESSION_SUBJECT,
+    ...(trimmedOperator ? { operator: trimmedOperator } : {}),
+  })
     .setProtectedHeader({ alg: 'HS256' })
     .setJti(jti)
     .setIssuedAt(iatS)
     .setExpirationTime(expS)
     .sign(getSecret());
+};
+
+export const sessionActorFromPayload = (
+  payload: { sub?: unknown; operator?: unknown } | null | undefined,
+): string | null => {
+  if (!payload || typeof payload.sub !== 'string' || !payload.sub) return null;
+  const op = typeof payload.operator === 'string' && payload.operator.trim() ? payload.operator.trim() : null;
+  return op ? `operator:${op}` : payload.sub;
+};
 
 /** Records a new session for this client and returns its token. */
-export const signSessionToken = async (client: ISessionClient = UNKNOWN_CLIENT): Promise<string> =>
-  signGrant(getAuthSessionStore().create(client));
+export const signSessionToken = async (client: ISessionClient = UNKNOWN_CLIENT, operator?: string): Promise<string> =>
+  signGrant(getAuthSessionStore().create(client), operator);
 
 /**
  * The session key changed: record its fingerprint (never the key) and end every session signed with the old key, with
@@ -90,7 +103,8 @@ export const renewSessionToken = async (
   const remaining = exp - Math.floor(now / 1000);
   if (remaining <= 0 || remaining >= MAX_AGE / 2) return null;
   const grant = getAuthSessionStore().renew(payload.jti, client, now);
-  return grant ? signGrant(grant) : null;
+  const operator = typeof payload.operator === 'string' ? payload.operator : undefined;
+  return grant ? signGrant(grant, operator) : null;
 };
 
 /** Ends the session (and its renewal chain) that this token belongs to. False when the token names no live session. */

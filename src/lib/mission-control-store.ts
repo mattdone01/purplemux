@@ -105,6 +105,7 @@ import {
 import { serverHome } from '@/lib/homes';
 
 const DEFAULT_DB_PATH = path.join(serverHome(), '.purplemux', 'mission-control.sqlite');
+let nextStoreInstanceId = 0;
 const SCHEMA_VERSION = 4;
 const DAY_MS = 86_400_000;
 const ANSWER_CLASS_WINDOW_DAYS = 7;
@@ -1711,6 +1712,52 @@ export class MissionControlStore {
       .run(event.id, contentHash(event.payload), event.workspaceId, event.runId, event.entityId, event.revision,
         event.type, toJson(event.payload), committedAt, committedAt);
     return eventFromRow(this.database.prepare('SELECT * FROM events WHERE id = ?').get(event.id) as IEventRow);
+  };
+
+  /** Lightweight monotonic change stamp for in-process + cross-process SQLite cache invalidation. */
+  private readonly instanceId = ++nextStoreInstanceId;
+
+  changeStamp = (): string =>
+    `${this.instanceId}:${this.database.prepare('SELECT total_changes()').pluck().get()}:${this.database.pragma('data_version', { simple: true })}`;
+
+  /** Latest committed event sequence without reading any snapshot tables. */
+  currentCursor = (): number =>
+    Number((this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS cursor FROM events').get() as { cursor: number }).cursor);
+
+  /** Point lookups for a single delivery handoff, avoiding a full-fleet snapshot scan. */
+  deliveryHandoffContext = (
+    runId: string,
+    answerId: string,
+  ): { run: IMissionRun | null; answer: IMissionAnswer | null; hasItem: boolean } => {
+    const run = this.runRow(runId);
+    const answer = this.answerRow(answerId);
+    const hasItem = answer ? this.itemRow(answer.item_id) !== undefined : false;
+    return {
+      run: run ? runFromRow(run) : null,
+      answer: answer ? answerFromRow(answer) : null,
+      hasItem,
+    };
+  };
+
+  /** Targeted lookups for orphan inbox reconciliation, avoiding a full-fleet snapshot scan. */
+  orphanSyncLookup = (
+    deliveryIds: readonly string[],
+    needsBootstrap: boolean,
+  ): { deliveries: Map<string, IMissionDelivery>; bootstrap: IMissionBootstrap | null } => {
+    const deliveries = new Map<string, IMissionDelivery>();
+    if (deliveryIds.length > 0) {
+      const stmt = this.database.prepare('SELECT * FROM deliveries WHERE id = ?');
+      for (const id of deliveryIds) {
+        const row = stmt.get(id) as IDeliveryRow | undefined;
+        if (row) deliveries.set(id, deliveryFromRow(row));
+      }
+    }
+    let bootstrap: IMissionBootstrap | null = null;
+    if (needsBootstrap) {
+      const latest = this.database.prepare('SELECT * FROM bootstrap ORDER BY created_at DESC, rowid DESC LIMIT 1').get() as IBootstrapRow | undefined;
+      bootstrap = latest ? this.bootstrapById(latest.id) : null;
+    }
+    return { deliveries, bootstrap };
   };
 
   snapshot = (workspaces: IMissionWorkspaceView[] = [], workspaceId?: string, options: IMissionSnapshotOptions = {}): IMissionSnapshot => {

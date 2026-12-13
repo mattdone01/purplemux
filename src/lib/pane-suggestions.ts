@@ -91,6 +91,7 @@ const COMPOSER_MARKER: Partial<Record<TPanelType, RegExp>> = {
   'claude-code': /^[ \t]*❯/,
   'codex-cli': /^[ \t]*›/,
   'grok-cli': /^[ \t]*[›❯>]/,
+  'agy-cli': /^[ \t]*[›❯>]/,
 };
 
 /** Index of the last line carrying the provider's composer marker, or -1. */

@@ -1382,6 +1382,67 @@ describe('stop classification (ADR-0018)', () => {
     expect(paste.mock.calls[1][1]).toContain('ended: DONE: gate green');
   });
 
+  it('deduplicates identical consecutive BLOCKED markers across turns, and fires again when the blocker changes or clears', async () => {
+    const { manager, paste } = await managerWithPaste();
+    const transcript = await writeLines('claude/blocked.jsonl', [claudeEnd('Still waiting.\n\nBLOCKED: needs prod SSO sign-in')]);
+    const entry = worker('claude-code', transcript);
+    manager.registerTab('worker', entry);
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(paste).toHaveBeenCalledTimes(1));
+    expect(paste.mock.calls[0][1]).toContain('ended: BLOCKED: needs prod SSO sign-in');
+
+    // Woken by a note (prompt-submit -> busy), ends on the exact same BLOCKED line: suppressed.
+    manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+    expect(entry.cliState).toBe('busy');
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(entry.cliState).toBe('ready-for-review'));
+    await settle();
+    expect(paste).toHaveBeenCalledTimes(1);
+
+    // Different BLOCKED line: delivered immediately.
+    await writeLines('claude/blocked.jsonl', [claudeEnd('New issue.\n\nBLOCKED: staging DB unreachable')]);
+    manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(paste).toHaveBeenCalledTimes(2));
+    expect(paste.mock.calls[1][1]).toContain('ended: BLOCKED: staging DB unreachable');
+
+    // Intervening DONE clears the previous blocker; returning to the old BLOCKED line fires again.
+    await writeLines('claude/blocked.jsonl', [claudeEnd('Recovered.\n\nDONE: checks complete')]);
+    manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(paste).toHaveBeenCalledTimes(3));
+    await writeLines('claude/blocked.jsonl', [claudeEnd('Expired.\n\nBLOCKED: staging DB unreachable')]);
+    manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(paste).toHaveBeenCalledTimes(4));
+    expect(paste.mock.calls[3][1]).toContain('ended: BLOCKED: staging DB unreachable');
+  });
+
+  it('skips idle-no-end-line for the tab holding mission.role.advisor or listed in watchdog.idle-no-end-line.ignore', async () => {
+    const file = path.join(mockHome.value, '.purplemux', 'fleet-config.json');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const setBy = { workspaceId: null, tabId: null, admin: true };
+    await fs.writeFile(file, JSON.stringify({
+      values: {
+        'mission.role.advisor': { value: 'ws-1/worker', version: 1, setAt: 0, setBy },
+        'watchdog.idle-no-end-line.ignore': { value: 'ws-1/worker2', version: 1, setAt: 0, setBy },
+      },
+      versions: { 'mission.role.advisor': 1, 'watchdog.idle-no-end-line.ignore': 1 },
+      history: [],
+    }));
+    const { manager, paste, entry, at } = await readyStop();
+    const other = { ...worker('claude-code', await writeLines('claude/s2.jsonl', [claudeEnd('All set.')])), tabName: 'w2', tmuxSession: 'tmux-worker2' };
+    manager.registerTab('worker2', other);
+    manager.updateTabFromHook('tmux-worker2', 'stop');
+    await waitFor(() => expect(other.turnEnd?.kind).toBe('ready-for-review'));
+    await settle();
+
+    await runTimers(manager, Math.max(at, other.turnEnd!.at) + 15 * MIN);
+    expect(paste).not.toHaveBeenCalled();
+    expect(entry.turnEnd).toMatchObject({ idleNudgeSentSeq: entry.turnEnd!.seq });
+    expect(other.turnEnd).toMatchObject({ idleNudgeSentSeq: other.turnEnd!.seq });
+  });
+
   it('sends a new end line from a stop while already ready-for-review', async () => {
     const { manager, paste, entry } = await readyStop();
     await writeLines('claude/s.jsonl', [claudeEnd('Follow-up done.\n\nDONE: follow-up')]);

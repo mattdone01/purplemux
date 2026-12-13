@@ -3,6 +3,7 @@ import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { STATUSLINE_SCRIPT_PATH, STATUSLINE_SCRIPT_CONTENT } from '@/lib/statusline-script';
 import {
+  AGY_HOOK_SCRIPT_CONTENT,
   CLAUDE_HOOK_TIMEOUT_SECONDS,
   CLAUDE_STOP_HOOK_TIMEOUT_SECONDS,
   CODEX_HOOK_SCRIPT_CONTENT,
@@ -10,6 +11,8 @@ import {
   HOOK_SCRIPT_CONTENT,
   writeScriptAtomic,
 } from '@/lib/hook-scripts';
+import { ensureAgyHookFile } from '@/lib/providers/agy/hook-config';
+import { AGY_HOOK_SCRIPT_PATH as AGY_HOOK_SCRIPT } from '@/lib/providers/agy/paths';
 import { ensureGrokHookFiles } from '@/lib/providers/grok/hook-config';
 import { GROK_HOOK_SCRIPT_PATH as GROK_HOOK_SCRIPT } from '@/lib/providers/grok/paths';
 import { agentHome } from '@/lib/homes';
@@ -17,6 +20,7 @@ import { agentHome } from '@/lib/homes';
 const log = createLogger('hooks');
 const codexLog = createLogger('codex-hook');
 const grokLog = createLogger('grok-hook');
+const agyLog = createLogger('agy-hook');
 
 const BASE_DIR = path.join(agentHome(), '.purplemux');
 const HOOKS_FILE = path.join(BASE_DIR, 'hooks.json');
@@ -27,7 +31,8 @@ const CODEX_HOOK_SCRIPT = path.join(BASE_DIR, 'codex-hook.sh');
 export const HOOK_SETTINGS_PATH = HOOKS_FILE;
 export const CODEX_HOOK_SCRIPT_PATH = CODEX_HOOK_SCRIPT;
 export const GROK_HOOK_SCRIPT_PATH = GROK_HOOK_SCRIPT;
-export { HOOK_SCRIPT_CONTENT, GROK_HOOK_SCRIPT_CONTENT };
+export const AGY_HOOK_SCRIPT_PATH = AGY_HOOK_SCRIPT;
+export { HOOK_SCRIPT_CONTENT, GROK_HOOK_SCRIPT_CONTENT, AGY_HOOK_SCRIPT_CONTENT };
 
 const hookEntry = (script: string, event: string, timeout = CLAUDE_HOOK_TIMEOUT_SECONDS, matcher = '') => [
   {
@@ -72,6 +77,7 @@ const buildHookSettings = () => ({
 export interface IEnsureHookSettingsResult {
   codexHookInstallFailed: boolean;
   grokHookInstallFailed: boolean;
+  agyHookInstallFailed: boolean;
 }
 
 export const ensureHookSettings = async (port: number): Promise<IEnsureHookSettingsResult> => {
@@ -100,19 +106,28 @@ export const ensureHookSettings = async (port: number): Promise<IEnsureHookSetti
     grokLog.error({ err }, 'grok hook install failed');
   }
 
+  let agyHookInstallFailed = false;
+  try {
+    await writeScriptAtomic(AGY_HOOK_SCRIPT, AGY_HOOK_SCRIPT_CONTENT, 0o700);
+    await ensureAgyHookFile(AGY_HOOK_SCRIPT);
+  } catch (err) {
+    agyHookInstallFailed = true;
+    agyLog.error({ err }, 'agy hook install failed');
+  }
+
   const settings = buildHookSettings();
   const content = JSON.stringify(settings, null, 2) + '\n';
 
   try {
     const existing = await files.read(HOOKS_FILE);
-    if (existing === content) return { codexHookInstallFailed, grokHookInstallFailed };
+    if (existing === content) return { codexHookInstallFailed, grokHookInstallFailed, agyHookInstallFailed };
   } catch {
     // file doesn't exist yet
   }
 
   await files.write(HOOKS_FILE, content, { mode: 0o600 });
   log.debug(`${HOOKS_FILE} created`);
-  return { codexHookInstallFailed, grokHookInstallFailed };
+  return { codexHookInstallFailed, grokHookInstallFailed, agyHookInstallFailed };
 };
 
 export const removePortFile = async (): Promise<void> => {

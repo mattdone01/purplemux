@@ -394,6 +394,54 @@ describe('rule: the party record ends on the marker, under the records root', ()
       expect(requests[1]).toMatchObject({ offset: 512 * 1024, expect: first!.pin, rule: requests[0].rule });
       expect(requests[0].rule).toMatchObject({ root });
     });
+
+    it('admits a party-records subdirectory strictly inside ~/.purplemux in single-user mode, while refusing links and state-root escapes', async () => {
+      const fakeHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-party-home-')));
+      const prevHome = process.env.HOME;
+      const prevAgentUser = process.env.PMUX_AGENT_USER;
+      process.env.HOME = fakeHome;
+      delete process.env.PMUX_AGENT_USER;
+      try {
+        const stateDir = path.join(fakeHome, '.purplemux');
+        const recordsDir = path.join(stateDir, 'party-records');
+        fs.mkdirSync(recordsDir, { recursive: true });
+        fs.writeFileSync(path.join(stateDir, 'standing-orders.md'), 'SECRET\nStatus: needs the owner\n');
+
+        // 1. Real record strictly inside ~/.purplemux/party-records succeeds.
+        const good = write('qa-multicurrency-phase-1211.md', '# Decision\n\nStatus: needs the owner\n', recordsDir);
+        expect(await readPartyRecord(good, recordsDir, files)).toEqual({
+          ok: true,
+          measured: 'last line "Status: needs the owner"',
+        });
+
+        // 2. A linked directory inside party-records pointing to ~/.purplemux is still refused.
+        fs.symlinkSync(stateDir, path.join(recordsDir, 'escape'));
+        const escaped = await readPartyRecord(path.join(recordsDir, 'escape', 'standing-orders.md'), recordsDir, files);
+        expect(escaped).toEqual({ ok: false, measured: `outside the records root ${recordsDir} once its links are resolved` });
+        expect(JSON.stringify(escaped)).not.toContain('SECRET');
+
+        // 3. Setting recordsRoot to ~/.purplemux itself gets no exemption.
+        const stateRootRead = await readPartyRecord(path.join(stateDir, 'standing-orders.md'), stateDir, files);
+        expect(stateRootRead).toEqual({ ok: false, measured: `outside the records root ${stateDir} once its links are resolved` });
+
+        // 4. A symlinked party-records dir pointing to ~/.purplemux gets no exemption.
+        const linkedRoot = path.join(stateDir, 'linked-records');
+        fs.symlinkSync(stateDir, linkedRoot);
+        const linkedRead = await readPartyRecord(path.join(linkedRoot, 'standing-orders.md'), linkedRoot, files);
+        expect(linkedRead).toEqual({ ok: false, measured: `outside the records root ${linkedRoot} once its links are resolved` });
+
+        // 5. In service-user mode (PMUX_AGENT_USER set), a root inside server state gets no exemption.
+        process.env.PMUX_AGENT_USER = 'root';
+        const svcRead = await readPartyRecord(good, recordsDir, files);
+        expect(svcRead).toEqual({ ok: false, measured: `outside the records root ${recordsDir} once its links are resolved` });
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        if (prevAgentUser === undefined) delete process.env.PMUX_AGENT_USER;
+        else process.env.PMUX_AGENT_USER = prevAgentUser;
+        fs.rmSync(fakeHome, { recursive: true, force: true });
+      }
+    });
   });
 
   it('the finding names the record, what was read and the marker it expected', () => {

@@ -177,5 +177,11 @@
   "programClipboardBlocked": "ペインのプログラムがテキストのコピーを求めましたが、ブロックしました。毎回確認するには、設定 › ターミナル › プログラムからのクリップボード要求 をオンにしてください。",
   "programClipboardTooLarge": "プログラムが {max, number} 文字を超えるテキストのコピーを求めたため、ブロックしました。",
   "programClipboardFailed": "クリップボードにコピーできませんでした",
-  "copySelectionMismatch": "コピーしませんでした: コピーされたテキストが画面上の選択範囲と一致しませんでした。"
+  "copySelectionMismatch": "コピーしませんでした: コピーされたテキストが画面上の選択範囲と一致しませんでした。",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

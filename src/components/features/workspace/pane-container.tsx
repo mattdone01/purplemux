@@ -32,6 +32,8 @@ import ClaudeCodePanel from '@/components/features/workspace/claude-code-panel';
 import CodexPanel from '@/components/features/workspace/codex-panel';
 import GrokPanel from '@/components/features/workspace/grok-panel';
 import { fetchGrokLaunchCommand } from '@/lib/providers/grok/client';
+import AgyPanel from '@/components/features/workspace/agy-panel';
+import { fetchAgyLaunchCommand } from '@/lib/providers/agy/client';
 import { panelTypeForProviderId } from '@/lib/agent-panel-types';
 import AgentSessionsPanel from '@/components/features/workspace/agent-sessions-panel';
 import WebInputBar from '@/components/features/workspace/web-input-bar';
@@ -154,6 +156,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const isClaudeCode = activePanelType === 'claude-code';
   const isCodex = activePanelType === 'codex-cli';
   const isGrok = activePanelType === 'grok-cli';
+  const isAgy = activePanelType === 'agy-cli';
   const isAgentSessionList = activePanelType === 'agent-sessions';
   const isAgentPanel = isAgentPanelType(activePanelType);
   const isWebBrowser = activePanelType === 'web-browser';
@@ -897,7 +900,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     }
   }, [layoutWsId, t]);
 
-  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' }) => {
+  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' | 'agy-cli' }) => {
     return fetch('/api/status/agent-launch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1007,6 +1010,23 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     void handleNewCodexSession();
   }, [ensureAgentInstalled, handleNewCodexSession, handleSwitchPanelType]);
 
+  const handleNewAgySession = useCallback(async () => {
+    if (status !== 'connected' || !activeTabId) return;
+    if (!await ensureAgentInstalled('agy')) return;
+    let command: string;
+    try {
+      command = await fetchAgyLaunchCommand();
+    } catch {
+      toast.error(t('agyLaunchFailed'));
+      return;
+    }
+    const sessionName = connectedSessionRef.current;
+    if (!await markAgentLaunch(activeTabId, { resetAgentSession: true, panelType: 'agy-cli' })) return;
+    if (activeTabIdRef.current !== activeTabId || connectedSessionRef.current !== sessionName) return;
+    useTabStore.getState().setSessionView(activeTabId, 'timeline');
+    sendStdin(`${command}\r`);
+  }, [status, sendStdin, activeTabId, ensureAgentInstalled, markAgentLaunch, t]);
+
   const handleSelectAgentSession = useCallback(async (session: IAgentSessionEntry) => {
     if (status !== 'connected' || !activeTabId) return;
     const target = readPane();
@@ -1086,13 +1106,17 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
           void handleNewGrokSession();
           return;
         }
+        if (provider === 'agy') {
+          void handleNewAgySession();
+          return;
+        }
         if (status === 'connected') void startClaude(target, null, claudeActions);
       })();
     };
 
     window.addEventListener('purplemux-start-agent', handleStartAgentRequest);
     return () => window.removeEventListener('purplemux-start-agent', handleStartAgentRequest);
-  }, [activeTabId, claudeActions, ensureAgentInstalled, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId, readPane, status]);
+  }, [activeTabId, claudeActions, ensureAgentInstalled, handleNewAgySession, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId, readPane, status]);
 
   const switchToAgentModeRef = useRef<(prompt: IAgentModePrompt) => Promise<void>>(async () => {});
   // S5b2-2d (#188 r1 (1), r2): the order and the guards of the switch are in `runAgentModeSwitch`, for both panels.
@@ -1380,6 +1404,17 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
                   removePendingMessageRef={removePendingMessageRef}
                 />
               )}
+              {isAgy && activeTab && !showInitialLoading && activeTabId && (
+                <AgyPanel
+                  key={activeTab.sessionName}
+                  tabId={activeTabId}
+                  sessionName={activeTab.sessionName}
+                  onNewSession={handleNewAgySession}
+                  scrollToBottomRef={scrollToBottomRef}
+                  addPendingMessageRef={addPendingMessageRef}
+                  removePendingMessageRef={removePendingMessageRef}
+                />
+              )}
               {isAgentPanel && !showInitialLoading && agentInputVisible && (
                 <WebInputBar
                   key={activeTabId}
@@ -1387,7 +1422,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
                   wsId={layoutWsId ?? undefined}
                   sessionName={activeTab?.sessionName}
                   agentSessionId={claudeSessionId}
-                  provider={isCodex ? 'codex' : 'claude'}
+                  provider={isCodex ? 'codex' : isGrok ? 'grok' : isAgy ? 'agy' : 'claude'}
                   cliState={claudeCliState}
                   sendStdin={sendWebStdin}
                   terminalWsConnected={status === 'connected'}
@@ -1395,7 +1430,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
                   focusTerminal={focus}
                   focusInputRef={focusInputRef}
                   setInputValueRef={setInputValueRef}
-                  onRestartSession={isCodex ? handleRestartCodexSession : handleRestartClaudeSession}
+                  onRestartSession={isCodex ? handleRestartCodexSession : isGrok ? handleNewGrokSession : isAgy ? handleNewAgySession : handleRestartClaudeSession}
                   onSend={handleScrollToBottom}
                   onOptimisticSend={handleOptimisticSend}
                   onAddPendingMessage={handleAddPendingMessage}

@@ -29,6 +29,7 @@ import {
   useThreadDraft,
 } from '@/components/features/mission-control/thread-draft-store';
 import type { IThreadDraft } from '@/components/features/mission-control/thread-draft-store';
+import { subscribeMissionUpdates } from '@/lib/mission-control-cache';
 import type { IMissionAttachment, IMissionComment, IMissionItemDetail } from '@/types/mission-control';
 
 // The item page of the Answers section (ADR-0051 §7): question, answer, the reply thread and a composer, for an item
@@ -403,7 +404,7 @@ export const resendComment = async (itemId: string, commentId: string, fetcher: 
 export const MissionItemPage = ({ itemId, answerSlot }: { itemId: string; answerSlot?: ReactNode }) => {
   const url = `/api/mission-control/items/${encodeURIComponent(itemId)}`;
   const detail = useSWR<IMissionItemDetail>(url, readMissionJson, {
-    refreshInterval: DETAIL_POLL_MS, refreshWhenHidden: false, revalidateOnFocus: true, keepPreviousData: true,
+    refreshInterval: DETAIL_POLL_MS, refreshWhenHidden: false, revalidateOnFocus: true, keepPreviousData: true, dedupingInterval: 2_000,
   });
   // A poll that brings no new reply keeps the same mark, so the effect sends nothing again.
   const readMark = pendingReadMark(detail.data);
@@ -414,6 +415,11 @@ export const MissionItemPage = ({ itemId, answerSlot }: { itemId: string; answer
   }, [itemId, readMark]);
   const [resend, setResend] = useState<TResendState>({});
   const { mutate } = detail;
+  useEffect(() => subscribeMissionUpdates((signal) => {
+    if (document.hidden) return;
+    if (signal.itemId && signal.itemId !== itemId) return;
+    void mutate();
+  }), [itemId, mutate]);
   const onResend = useCallback((commentId: string) => {
     setResend((current) => ({ ...current, [commentId]: { pending: true, error: null } }));
     void resendComment(itemId, commentId).then(async (error) => {

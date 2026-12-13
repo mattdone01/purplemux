@@ -427,6 +427,29 @@ describe('inbox dispatcher (ADR-0012)', () => {
     expect(world.state.items).toEqual([]);
   });
 
+  it('batches 7-day retention pruning between INBOX_PRUNE_INTERVAL_MS intervals so quiet 2s ticks skip rewrites', async () => {
+    const { world, dispatcher, enqueue } = setup();
+    enqueue();
+    await dispatcher.tick();
+    const deliveredAt = world.state.items[0].transitionAt;
+    // Tick just before 7d: sets lastPruneAt near 7d - 2s.
+    world.clock = deliveredAt + 7 * 24 * 60 * 60 * 1000 - 2_000;
+    await dispatcher.tick();
+    expect(world.state.items).toHaveLength(1);
+
+    // 4 seconds later the delivered item is past 7d, but within INBOX_PRUNE_INTERVAL_MS: quiet tick defers the rewrite.
+    world.clock += 4_000;
+    const before = world.state;
+    await dispatcher.tick();
+    expect(world.state).toBe(before);
+    expect(world.state.items).toHaveLength(1);
+
+    // Once 15 minutes pass, the next tick prunes the aged terminal item in a batch.
+    world.clock += 15 * 60_000;
+    await dispatcher.tick();
+    expect(world.state.items).toEqual([]);
+  });
+
   it('never runs two ticks at once', async () => {
     const { world, dispatcher, deliver, enqueue } = setup();
     let release!: () => void;

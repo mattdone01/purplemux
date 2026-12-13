@@ -177,5 +177,11 @@
   "programClipboardBlocked": "Un programme d’un volet a demandé à copier du texte. Bloqué. Pour être sollicité à chaque fois, activez Paramètres › Terminal › Demandes de presse-papiers des programmes.",
   "programClipboardTooLarge": "Un programme a demandé à copier plus de {max, number} caractères. Bloqué.",
   "programClipboardFailed": "Impossible de copier dans le presse-papiers",
-  "copySelectionMismatch": "Non copié : le texte copié ne correspondait pas à la sélection à l’écran."
+  "copySelectionMismatch": "Non copié : le texte copié ne correspondait pas à la sélection à l’écran.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

@@ -32,8 +32,8 @@ describe('the workspace prompt (story 15, AC 2)', () => {
 
   it('lists grok-cli among the tab types it creates and the tmux tabs', async () => {
     const body = await written();
-    expect(body).toContain('claude-code | codex-cli | grok-cli | agent-sessions');
-    expect(body).toContain('`terminal` / `claude-code` / `codex-cli` / `grok-cli` tabs');
+    expect(body).toContain('claude-code | codex-cli | grok-cli | agy-cli | agent-sessions');
+    expect(body).toContain('`terminal` / `claude-code` / `codex-cli` / `grok-cli` / `agy-cli` tabs');
   });
 
   it('seat-prompt-address-line: holds the tab address line exactly once, after the tab send line (ADR-0050)', async () => {

@@ -53,6 +53,7 @@ vi.mock('@/lib/claude-command', () => ({
 }));
 const dirs = vi.hoisted(() => ({ remote: true as boolean | Error }));
 vi.mock('@/lib/providers/grok', () => ({ grokProvider: { buildLaunchCommand: vi.fn() } }));
+vi.mock('@/lib/providers/agy', () => ({ agyProvider: { buildLaunchCommand: vi.fn() } }));
 vi.mock('@/lib/status-manager', () => ({
   getStatusManager: () => ({ registerTab, registerSeat, markAgentLaunch: vi.fn(), getAllForClient: () => ({}) }),
 }));

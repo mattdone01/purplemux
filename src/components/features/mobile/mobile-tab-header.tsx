@@ -4,6 +4,7 @@ import { useTranslations } from 'next-intl';
 import ClaudeCodeIcon from '@/components/icons/claude-code-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import TabStatusIndicator from '@/components/features/workspace/tab-status-indicator';
 import CopyPaneDrawer from '@/components/features/workspace/copy-pane-drawer';
 import useTabStore from '@/hooks/use-tab-store';
@@ -152,6 +153,7 @@ const MobileTabHeader = ({
     if (panelType === 'claude-code') return <ClaudeCodeIcon size={16} />;
     if (panelType === 'codex-cli') return <OpenAIIcon size={16} className="shrink-0 text-foreground" aria-label="Codex" />;
     if (panelType === 'grok-cli') return <GrokIcon size={16} className="shrink-0 text-foreground" aria-label="Grok" />;
+    if (panelType === 'agy-cli') return <AgyIcon size={16} className="shrink-0 text-foreground" aria-label="Antigravity" />;
     if (panelType === 'diff') return <GitCompareArrows className={cn(iconClassName, 'text-muted-foreground')} />;
     if (panelType === 'agent-sessions') return <History className={cn(iconClassName, 'text-muted-foreground')} />;
     return (

@@ -1,7 +1,7 @@
 export type TPeriod = 'today' | '7d' | '30d' | 'all';
 
 /** Providers whose usage the stats surfaces attribute separately. */
-export type TStatsProvider = 'claude' | 'codex' | 'grok';
+export type TStatsProvider = 'claude' | 'codex' | 'grok' | 'agy';
 
 // --- stats-cache.json ---
 
@@ -13,9 +13,11 @@ export interface IStatsCacheDailyActivity {
   claudeMessageCount?: number;
   codexMessageCount?: number;
   grokMessageCount?: number;
+  agyMessageCount?: number;
   claudeSessionCount?: number;
   codexSessionCount?: number;
   grokSessionCount?: number;
+  agySessionCount?: number;
 }
 
 export interface ITokenBreakdown {

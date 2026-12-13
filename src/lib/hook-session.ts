@@ -13,12 +13,12 @@ export const queryString = (query: IHookDelivery['query'], key: string): string 
 export const bodyRecord = (body: unknown): Record<string, unknown> =>
   body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
 
-export type TLocalHookHandler = 'codex' | 'grok' | 'claude-tool' | 'claude-stop' | 'claude';
+export type TLocalHookHandler = 'codex' | 'grok' | 'agy' | 'claude-tool' | 'claude-stop' | 'claude';
 
 /** The handler a local (not remote) delivery goes to: the one routing table that `dispatchHook` and the auth read. */
 export const localHookHandler = (query: IHookDelivery['query']): TLocalHookHandler => {
   const provider = queryString(query, 'provider') ?? 'claude';
-  if (provider === 'codex' || provider === 'grok') return provider;
+  if (provider === 'codex' || provider === 'grok' || provider === 'agy') return provider;
   const kind = queryString(query, 'kind');
   if (kind === 'tool') return 'claude-tool';
   if (kind === 'stop') return 'claude-stop';
@@ -33,7 +33,7 @@ export const localHookHandler = (query: IHookDelivery['query']): TLocalHookHandl
  */
 export const localHookSession = (query: IHookDelivery['query'], body: unknown): string | null => {
   const handler = localHookHandler(query);
-  const value = handler === 'codex' || handler === 'grok' ? queryString(query, 'tmuxSession')
+  const value = handler === 'codex' || handler === 'grok' || handler === 'agy' ? queryString(query, 'tmuxSession')
     : handler === 'claude' ? bodyRecord(body).session
       : queryString(query, 'session');
   return typeof value === 'string' && value ? value : null;

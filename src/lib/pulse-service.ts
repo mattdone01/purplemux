@@ -23,7 +23,7 @@ const log = createLogger('pulse');
 export const PULSE_CACHE_MS = 60_000;
 /** One source's read; past it the source is unknown "read timed out" (a hung sshfs read never holds the pulse). */
 export const PULSE_READ_DEADLINE_MS = 10_000;
-const AGENT_PANELS = new Set(['claude-code', 'codex-cli', 'grok-cli']);
+const AGENT_PANELS = new Set(['claude-code', 'codex-cli', 'grok-cli', 'agy-cli']);
 const WORKING_STATES = new Set(['busy', 'needs-input']);
 
 export interface IPulseDeps {

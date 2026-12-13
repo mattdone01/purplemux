@@ -39,7 +39,7 @@ interface IWebInputBarProps {
   wsId?: string;
   sessionName?: string;
   agentSessionId?: string | null;
-  provider?: 'claude' | 'codex' | 'grok';
+  provider?: 'claude' | 'codex' | 'grok' | 'agy';
   cliState: TCliState;
   sendStdin: (data: string) => void;
   terminalWsConnected: boolean;
@@ -86,7 +86,11 @@ const WebInputBar = ({
   const isMobileDevice = useIsMobileDevice();
   const inactiveMessage = provider === 'codex'
     ? t('codexInactiveMessage')
-    : provider === 'grok' ? t('grokInactiveMessage') : t('inputDisabledPlaceholder');
+    : provider === 'grok'
+      ? t('grokInactiveMessage')
+      : provider === 'agy'
+        ? t('agyInactiveMessage')
+        : t('inputDisabledPlaceholder');
 
   const handleMessageSent = useCallback(
     (message: string) => {

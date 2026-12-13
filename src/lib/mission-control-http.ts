@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { SESSION_COOKIE, extractCookie, verifySessionToken } from '@/lib/auth';
+import { SESSION_COOKIE, extractCookie, sessionActorFromPayload, verifySessionToken } from '@/lib/auth';
 import type { ISessionClient } from '@/lib/auth-session-store';
 import { sessionClientOfRequest } from '@/lib/session-client';
 import { isMissionControlError, MissionControlError } from '@/lib/mission-control-errors';
@@ -23,11 +23,12 @@ export const requireMissionHumanSession = async (req: NextApiRequest): Promise<I
   const client = sessionClientOfRequest(req);
   const token = extractCookie(req.headers.cookie ?? '', SESSION_COOKIE);
   const payload = token ? await verifySessionToken(token, client) : null;
-  if (!payload || typeof payload.sub !== 'string' || !payload.sub) {
+  const actor = sessionActorFromPayload(payload);
+  if (!payload || !actor) {
     throw new MissionControlError(401, 'unauthorized', 'Authentication required');
   }
   return {
-    actor: payload.sub,
+    actor,
     sessionId: typeof payload.sid === 'string' ? payload.sid : null,
     client: { remoteAddr: client.remoteAddr, userAgent: client.userAgent, device: client.device },
   };

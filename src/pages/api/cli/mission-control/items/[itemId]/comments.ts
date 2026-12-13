@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { broadcastMissionUpdate } from '@/lib/mission-control-broadcast';
 import { requireItemInWorkspace, requireMissionCliWrite } from '@/lib/mission-cli-access';
 import { sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 import { getMissionControlStore } from '@/lib/mission-control-store';
@@ -28,6 +29,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const item = itemId ? store.attentionItem(itemId) : null;
     requireItemInWorkspace(item, caller.workspaceId, 'attention item');
     const result = store.addComment(item.id, parseMissionComment(req.body), 'agent', caller.actor);
+    if (!result.replayed) broadcastMissionUpdate({ workspaceId: caller.workspaceId, itemId: item.id });
     void alertMissionReply({
       item: { id: item.id, workspaceId: caller.workspaceId, title: item.title },
       comment: result.comment,

@@ -14,9 +14,15 @@ export type TNoteSummaryProvider = TAgentProvider;
 
 const log = createLogger('config');
 
+export interface IOperatorAccount {
+  username: string;
+  passwordHash: string;
+}
+
 export interface IConfigData {
   authPassword?: string;
   authSecret?: string;
+  operators?: IOperatorAccount[];
   appTheme?: string;
   terminalTheme?: { light: string; dark: string };
   customCSS?: string;
@@ -94,15 +100,19 @@ const emptyConfig = (): IConfigData => ({
  * for the page). The one helper for every place that serves config to a client.
  */
 export const clientSafeConfig = (config: IConfigData): {
-  safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand' | 'loginRefusedSources' | 'loginRefuseLocal'>;
+  safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand' | 'loginRefusedSources' | 'loginRefuseLocal' | 'operators'>;
   hasAuthPassword: boolean;
+  operatorUsernames: string[];
 } => {
   const {
     authPassword, authSecret: _authSecret, hostSignalCommand: _hostSignalCommand, loginRefusedSources: _loginRefusedSources,
-    loginRefuseLocal: _loginRefuseLocal,
+    loginRefuseLocal: _loginRefuseLocal, operators,
     ...safe
   } = config;
-  return { safe, hasAuthPassword: !!authPassword };
+  const operatorUsernames = (operators ?? [])
+    .map((o) => (typeof o?.username === 'string' ? o.username.trim() : ''))
+    .filter(Boolean);
+  return { safe, hasAuthPassword: !!authPassword, operatorUsernames };
 };
 
 export const readConfig = async (): Promise<IConfigData | null> => {

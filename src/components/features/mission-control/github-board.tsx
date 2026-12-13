@@ -13,6 +13,7 @@ import {
 } from '@/components/features/mission-control/github-board-model';
 import { IDLE_FLAG_MS, idleOf } from '@/lib/github-board/metrics';
 import { IN_PROGRESS_RULE } from '@/lib/github-board/query';
+import useMissionSwrCache from '@/hooks/use-mission-swr-cache';
 import { cn } from '@/lib/utils';
 import { GITHUB_WINDOWS } from '@/types/github-board';
 import type {
@@ -36,7 +37,13 @@ const readJson = async <T,>(url: string): Promise<T> => {
   return response.json() as Promise<T>;
 };
 
-const POLL = { refreshInterval: GITHUB_BOARD_REFRESH_MS, refreshWhenHidden: false, revalidateOnFocus: true } as const;
+const GITHUB_BOARD_CACHE_MAX_AGE_MS = 15 * 60_000;
+const POLL = {
+  refreshInterval: GITHUB_BOARD_REFRESH_MS, refreshWhenHidden: false,
+  revalidateOnFocus: true,
+  dedupingInterval: 30_000,
+  keepPreviousData: true,
+} as const;
 
 const Section = ({ id, title, note, children }: { id: string; title: string; note?: ReactNode; children: ReactNode }) => (
   <section aria-labelledby={`gh-${id}-heading`} className="min-w-0 space-y-3 rounded-lg border bg-card/50 p-3 sm:p-4" data-gh-section={id}>
@@ -303,6 +310,7 @@ const DailyChart = ({ points }: { points: IGithubDailyPoint[] }) => {
 export interface IGithubBoardContentProps {
   response?: IGithubBoardResponse;
   error: string | null;
+  refreshing?: boolean;
   onRetry: () => void;
   onAdd: (repo: string) => Promise<boolean>;
   onRemove: (repo: string) => void;
@@ -319,7 +327,7 @@ const LoadFailure = ({ error, onRetry }: { error: string; onRetry: () => void })
   </div>
 );
 
-const Header = ({ board }: { board: IGithubBoard }) => {
+const Header = ({ board, refreshing = false, onRefresh }: { board: IGithubBoard; refreshing?: boolean; onRefresh?: () => void }) => {
   const age = readAgeText(board);
   return (
     <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -331,15 +339,23 @@ const Header = ({ board }: { board: IGithubBoard }) => {
           {board.nextReadAt !== null ? ` · next read ${aedtTime(board.nextReadAt)}` : ''}
         </p>
       </div>
-      <span className={cn('flex items-center gap-1 text-xs', age.stale ? 'text-ui-amber' : 'text-muted-foreground')} data-gh-read-age>
-        {age.stale && <AlertTriangle className="h-3.5 w-3.5" />}{age.text}
-      </span>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={cn('flex items-center gap-1 text-xs', age.stale ? 'text-ui-amber' : 'text-muted-foreground')} data-gh-read-age>
+          {age.stale && <AlertTriangle className="h-3.5 w-3.5" />}{age.text}
+        </span>
+        {onRefresh && (
+          <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={refreshing} aria-label="Refresh GitHub board">
+            <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+            Refresh
+          </Button>
+        )}
+      </div>
     </div>
   );
 };
 
 export const GithubBoardContent = (props: IGithubBoardContentProps) => {
-  const { response, error, onRetry, onAdd, onRemove, pending, changeError, selectedWindow, onWindow } = props;
+  const { response, error, refreshing = false, onRetry, onAdd, onRemove, pending, changeError, selectedWindow, onWindow } = props;
   const previous = (
     <p className="text-xs text-muted-foreground">
       <Link href="/mission-control?view=legacy-board" shallow className="underline-offset-2 hover:underline" data-view-link="legacy-board">Previous board</Link>
@@ -361,7 +377,7 @@ export const GithubBoardContent = (props: IGithubBoardContentProps) => {
   const issuesOff = board.repos.filter((repo) => repo.issuesEnabled === false).map((repo) => repo.repo);
   return (
     <div className="space-y-5" data-github-board="">
-      <Header board={board} />
+      <Header board={board} refreshing={refreshing} onRefresh={onRetry} />
       {error && (
         <p role="status" className="flex items-start gap-2 rounded-md border border-ui-red/20 bg-ui-red/5 px-3 py-2 text-sm text-ui-red">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><span className="min-w-0 break-words">Live refresh failed: {error}. Showing the last answer.</span>
@@ -424,6 +440,7 @@ const errorText = (error: unknown): string | null => (error ? (error instanceof 
 
 const GithubBoard = () => {
   const swr = useSWR<IGithubBoardResponse>(GITHUB_BOARD_URL, readJson, POLL);
+  useMissionSwrCache('github-board', swr.data, swr.mutate, GITHUB_BOARD_CACHE_MAX_AGE_MS, GITHUB_BOARD_REFRESH_MS);
   const [selectedWindow, setSelectedWindow] = useState<TGithubWindow>('7d');
   const [pending, setPending] = useState(false);
   const [changeError, setChangeError] = useState<string | null>(null);
@@ -452,7 +469,7 @@ const GithubBoard = () => {
     }
   };
   return (
-    <GithubBoardContent response={swr.data} error={errorText(swr.error)} onRetry={() => void swr.mutate()}
+    <GithubBoardContent response={swr.data} error={errorText(swr.error)} refreshing={swr.isValidating} onRetry={() => void swr.mutate()}
       onAdd={(repo) => change('add', repo)} onRemove={(repo) => void change('remove', repo)} pending={pending} changeError={changeError}
       selectedWindow={selectedWindow} onWindow={setSelectedWindow} />
   );

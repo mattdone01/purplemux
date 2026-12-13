@@ -10,6 +10,7 @@ import { getProviderByPanelType } from '@/lib/providers/registry';
 import { CODEX_PROCESS_UNREAD, isCurrentCodexRuntime, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
+import { broadcastMissionUpdate, readCachedWorkspaceViews } from '@/lib/mission-control-broadcast';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
 import { applyCloseFiles, defaultCloseFileDeps } from '@/lib/mission-close-files';
 import { isReceiptNotice } from '@/lib/mission-receipt-watchdog';
@@ -32,11 +33,13 @@ import {
 } from '@/lib/mission-control-store';
 import type {
   IMissionAgentObservation,
+  IMissionAnswer,
   IMissionBinding,
   IMissionBootstrap,
   IMissionDelivery,
   IMissionEvent,
   IMissionEvidence,
+  IMissionRun,
   IMissionSnapshot,
   IMissionWorkspaceView,
   TMissionActivity,
@@ -73,7 +76,7 @@ export type IMissionControlRuntimeStore = Pick<MissionControlStore,
   | 'claimBootstrapEntry'
   | 'validateBootstrapAttempt'
   | 'completeBootstrapAttempt'
->;
+> & Partial<Pick<MissionControlStore, 'currentCursor' | 'deliveryHandoffContext' | 'orphanSyncLookup'>>;
 
 /** The configured orchestrator of a workspace and every tab its layout holds. */
 export interface IMissionOrchestratorTarget {
@@ -537,7 +540,7 @@ const defaultDeps: IMissionRuntimeDeps = {
   getStore: getMissionControlStore,
   now: () => Date.now(),
   discover,
-  workspaceViews,
+  workspaceViews: () => readCachedWorkspaceViews(workspaceViews),
   resolveIdentity: resolveMissionTargetIdentity,
   observeTarget: observeMissionTarget,
   orchestratorTarget: resolveMissionOrchestratorTarget,
@@ -655,9 +658,10 @@ export class MissionControlRuntime {
 
   async bootstrap(input: { bootstrapId: string; reconcile: boolean }): Promise<IMissionBootstrap> {
     const store = this.deps.getStore();
-    const boundarySeq = store.snapshot().cursor;
+    const boundarySeq = store.currentCursor ? store.currentCursor() : store.snapshot().cursor;
     const discovery = await this.deps.discover(input.bootstrapId, input.reconcile, boundarySeq);
     const result = store.reconcileDiscovery(discovery);
+    broadcastMissionUpdate({ workspaces: true });
     void this.tick().catch((error) => {
       log.error({ err: error }, 'Mission Control post-bootstrap worker pass failed');
     });
@@ -702,6 +706,7 @@ export class MissionControlRuntime {
       }
     }
     log.info({ workspaceId, cause, runIds: events.map((event) => event.runId) }, 'Mission Control runs rebound to the orchestrator');
+    broadcastMissionUpdate({ workspaceId });
   }
 
   /**
@@ -790,11 +795,20 @@ export class MissionControlRuntime {
       store.finalizeDeliveryAttempt(claimed.id, claimed.updatedAt, claimedBinding, { state: 'held', nextAttemptAt: null, lastError });
     };
 
-    const snapshot = store.snapshot();
-    const run = snapshot.runs.find((candidate) => candidate.id === claimed.runId);
+    let run: IMissionRun | null;
+    let answer: IMissionAnswer | null;
+    let hasItem = false;
+    if (store.deliveryHandoffContext) {
+      ({ run, answer, hasItem } = store.deliveryHandoffContext(claimed.runId, claimed.answerId));
+    } else {
+      const snapshot = store.snapshot();
+      run = snapshot.runs.find((candidate) => candidate.id === claimed.runId) ?? null;
+      answer = snapshot.answers.find((candidate) => candidate.id === claimed.answerId) ?? null;
+      const answerItemId = answer?.itemId;
+      hasItem = answerItemId ? snapshot.items.some((item) => item.id === answerItemId) : false;
+    }
     if (!run?.binding || run.binding.generation !== claimedBinding.generation) return hold('run-binding-changed');
-    const answer = snapshot.answers.find((candidate) => candidate.id === claimed.answerId);
-    if (!answer || !snapshot.items.some((item) => item.id === answer.itemId)) return hold('delivery-records-incomplete');
+    if (!answer || !hasItem) return hold('delivery-records-incomplete');
     const eligibility = store.validateDeliveryAttempt(claimed.id, claimed.updatedAt, claimedBinding);
     if (!eligibility.ok) return hold(`dispatch-ineligible:${eligibility.reason}`);
 
@@ -957,10 +971,12 @@ export class MissionControlRuntime {
     }
 
     // Pastes the preflight allowed: settle once the inbox recorded the outcome.
+    let settledAny = false;
     for (const [itemId, claim] of [...this.claims]) {
       const item = items.get(itemId);
       if (item?.state === 'queued') continue; // the paste is still in flight
       this.claims.delete(itemId);
+      settledAny = true;
       const held = heldFromItem(item);
       if (claim.type === 'delivery') {
         store.finalizeDeliveryAttempt(claim.id, claim.updatedAt, claim.binding, held === null
@@ -972,6 +988,7 @@ export class MissionControlRuntime {
           : { state: 'held', reason: held });
       }
     }
+    if (settledAny) broadcastMissionUpdate();
 
     // Rows still waiting whose item ended without a paste: held, with the inbox's reason.
     for (const row of handoffs.deliveries) {
@@ -1007,15 +1024,29 @@ export class MissionControlRuntime {
     // A comment notice is the comment worker's own (ADR-0051 §4): its sync settles it.
     const orphans = [...items.values()].filter((item) => item.state === 'queued' && !referenced.has(item.id) && !isCommentNotice(item));
     if (orphans.length === 0) return true;
-    const snapshot = store.snapshot();
+    const deliveryIds: string[] = [];
+    let needsBootstrap = false;
+    for (const item of orphans) {
+      if (item.dedupeKey.startsWith('mission:delivery:')) deliveryIds.push(item.dedupeKey.slice('mission:delivery:'.length));
+      else if (item.dedupeKey.startsWith('mission:bootstrap:')) needsBootstrap = true;
+    }
+    let deliveriesById: Map<string, IMissionDelivery> | null = null;
+    let bootstrap: IMissionBootstrap | null = null;
+    let fallbackSnapshot: IMissionSnapshot | null = null;
+    if (store.orphanSyncLookup) {
+      ({ deliveries: deliveriesById, bootstrap } = store.orphanSyncLookup(deliveryIds, needsBootstrap));
+    } else {
+      fallbackSnapshot = store.snapshot();
+      bootstrap = fallbackSnapshot.bootstrap;
+    }
     for (const item of orphans) {
       const deliveryId = item.dedupeKey.startsWith('mission:delivery:') ? item.dedupeKey.slice('mission:delivery:'.length) : null;
       const bootKey = item.dedupeKey.startsWith('mission:bootstrap:') ? item.dedupeKey.slice('mission:bootstrap:'.length) : null;
       const row = deliveryId
-        ? snapshot.deliveries.find((candidate) => candidate.id === deliveryId)
+        ? (deliveriesById ? deliveriesById.get(deliveryId) : fallbackSnapshot?.deliveries.find((candidate) => candidate.id === deliveryId))
         : undefined;
-      const entry = !deliveryId && bootKey && snapshot.bootstrap
-        ? snapshot.bootstrap.entries.find((candidate) => missionBootstrapKey(snapshot.bootstrap!.id, candidate.workspaceId, candidate.runId) === bootKey)
+      const entry = !deliveryId && bootKey && bootstrap
+        ? bootstrap.entries.find((candidate) => missionBootstrapKey(bootstrap!.id, candidate.workspaceId, candidate.runId) === bootKey)
         : undefined;
       const rowState = row?.state ?? entry?.state;
       const rowMarker = row ? row.lastError : entry?.reason ?? null;
@@ -1044,8 +1075,8 @@ export const rebindMissionRunsToOrchestrator = (
   cause: TMissionRebindCause,
 ): Promise<IMissionEvent[]> => getMissionControlRuntime().rebindToOrchestrator(workspaceId, tabId, cause);
 
-export const getMissionSnapshot = (workspaceId?: string): Promise<IMissionSnapshot> =>
-  getMissionControlRuntime().snapshot(workspaceId);
+export const getMissionSnapshot = (workspaceId?: string, options?: IMissionSnapshotOptions): Promise<IMissionSnapshot> =>
+  getMissionControlRuntime().snapshot(workspaceId, options);
 
 /** The fleet's orphaned answers (mc-receipts R8c): served to the owner-chat holder's CLI snapshot only. */
 export const getMissionOrphanedTotals = (): Promise<Pick<IMissionSnapshot, 'orphanedTotal' | 'orphanedByWorkspace'>> =>

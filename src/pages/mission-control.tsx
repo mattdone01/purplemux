@@ -33,7 +33,11 @@ import {
 } from '@/components/features/mission-control/mission-control-utils';
 import type { IMissionDraft, IMissionDraftPatch } from '@/components/features/mission-control/mission-control-utils';
 import useBrowserTitle from '@/hooks/use-browser-title';
-import useMissionControl, { normalizeMissionItem } from '@/hooks/use-mission-control';
+import useMissionControl, {
+  MISSION_BACKGROUND_POLL_INTERVAL_MS,
+  MISSION_POLL_INTERVAL_MS,
+  normalizeMissionItem,
+} from '@/hooks/use-mission-control';
 import { useSelectWorkspace } from '@/hooks/use-sidebar-actions';
 import type {
   IMissionAnswerResponse,
@@ -64,17 +68,21 @@ const MissionControlPage = () => {
   useBrowserTitle(view === 'portfolio' ? 'Portfolio board' : 'Mission Control');
   const [legacyOpen, setLegacyOpen] = useState(false);
   const selectWorkspace = useSelectWorkspace();
+  const activeAnswersPoll = legacyOpen || view === 'answers' || Boolean(focusItemId);
   const {
     snapshot,
     loading,
     refreshing,
     unsupported,
     error,
+    lastSyncedAt,
     refresh,
     applyAnswer,
     applyItem,
     applyBootstrap,
-  } = useMissionControl();
+  } = useMissionControl({
+    pollIntervalMs: activeAnswersPoll ? MISSION_POLL_INTERVAL_MS : MISSION_BACKGROUND_POLL_INTERVAL_MS,
+  });
   const [drafts, setDrafts] = useState<Record<string, IMissionDraft>>({});
   const [bootstrapPending, setBootstrapPending] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -264,9 +272,10 @@ const MissionControlPage = () => {
           unsupported={unsupported}
           error={error}
           refreshing={refreshing}
+          lastSyncedAt={lastSyncedAt}
           drafts={drafts}
           focusItemId={focusItemId}
-          onRetry={() => void refresh()}
+          onRetry={() => void refresh({ queueIfInFlight: true, ignoreEtag: true })}
           onDraftChange={handleDraftChange}
           onAdoptCurrent={handleAdoptCurrent}
           onSubmit={(item) => void handleSubmit(item)}

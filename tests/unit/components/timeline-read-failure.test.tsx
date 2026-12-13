@@ -119,7 +119,7 @@ describe('the client wiring (source pins)', () => {
   });
 
   it('every panel that reads the timeline passes the read failure to its view', () => {
-    const panels = ['workspace/claude-code-panel', 'workspace/codex-panel', 'workspace/grok-panel', 'mobile/mobile-claude-code-panel', 'mobile/mobile-codex-panel', 'mobile/mobile-grok-panel'];
+    const panels = ['workspace/claude-code-panel', 'workspace/codex-panel', 'workspace/grok-panel', 'workspace/agy-panel', 'mobile/mobile-claude-code-panel', 'mobile/mobile-codex-panel', 'mobile/mobile-grok-panel', 'mobile/mobile-agy-panel'];
     const users = fs.readdirSync(path.join(ROOT, 'src/components/features'), { recursive: true, encoding: 'utf8' })
       .filter((file) => file.endsWith('.tsx') && read(`src/components/features/${file}`).includes('useTimeline({'))
       .map((file) => file.replace(/\.tsx$/, '').split(path.sep).join('/'))

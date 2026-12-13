@@ -11,6 +11,7 @@ import useGitStatusStore from '@/hooks/use-git-status-store';
 import { useLayoutStore } from '@/hooks/use-layout';
 import { formatTabTitle } from '@/lib/tab-title';
 import { collectAllTabs } from '@/lib/layout-tree';
+import { emitMissionUpdate } from '@/lib/mission-control-cache';
 import type { ILastEvent, INotificationAlertMessage, TStatusServerMessage } from '@/types/status';
 import { itemPageUrl } from '@/components/features/mission-control/answers-model';
 
@@ -39,6 +40,7 @@ export const ackNotificationInput = (tabId: string, seq: number) => {
 };
 
 const MISSION_CONTROL_PATH = '/mission-control';
+const MISSION_ALERT_KINDS = new Set(['attention-opened', 'mission-reply', 'mission-unreceived']);
 
 /**
  * A `flag` alert is a fleet-level fact (ADR-0032), and an `attention-opened` alert is a Mission
@@ -46,6 +48,14 @@ const MISSION_CONTROL_PATH = '/mission-control';
  * link to Mission Control.
  */
 export const showNotificationAlert = ({ alert }: INotificationAlertMessage): void => {
+  if (MISSION_ALERT_KINDS.has(alert.kind)) {
+    emitMissionUpdate({
+      source: 'alert',
+      workspaceId: alert.workspaceId || undefined,
+      itemId: alert.itemId,
+      at: alert.at,
+    });
+  }
   if (alert.kind === 'flag' || alert.kind === 'attention-opened') {
     toast.warning(alert.workspaceName ? `${alert.title} · ${alert.workspaceName}` : alert.title, {
       id: alert.id,
@@ -89,6 +99,7 @@ const refreshGitStatusAfterStop = (tabId: string, event: ILastEvent) => {
 
 const useAgentStatus = () => {
   const retryCountRef = useRef(0);
+  const hasConnectedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
@@ -104,8 +115,11 @@ const useAgentStatus = () => {
 
       ws.onopen = () => {
         if (!mountedRef.current) return;
+        const reconnected = hasConnectedRef.current;
+        hasConnectedRef.current = true;
         retryCountRef.current = 0;
         useTabStore.getState().setStatusWsConnected(true);
+        if (reconnected) emitMissionUpdate({ source: 'reconnect' });
       };
 
       ws.onmessage = (event) => {
@@ -181,6 +195,16 @@ const useAgentStatus = () => {
 
             case 'notification:alert':
               showNotificationAlert(msg);
+              break;
+
+            case 'mission:updated':
+              emitMissionUpdate({
+                source: 'ws',
+                cursor: msg.cursor,
+                workspaceId: msg.workspaceId,
+                itemId: msg.itemId,
+                at: msg.at,
+              });
               break;
           }
         } catch {

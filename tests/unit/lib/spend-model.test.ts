@@ -129,7 +129,7 @@ describe('spend model', () => {
     expect(view.rows).toEqual([]);
     expect(view.unattributed).toBeNull();
     expect(view.totals).toMatchObject({ totalTokens: 0, costUsd: null });
-    expect(view.dayBasis).toEqual({ claude: 'message', codex: 'session-start', grok: 'session-start' });
+    expect(view.dayBasis).toEqual({ claude: 'message', codex: 'session-start', grok: 'session-start', agy: 'session-start' });
     expect(view.index).toBe(INDEX);
     expect(view.generatedAt).toBe(42);
   });

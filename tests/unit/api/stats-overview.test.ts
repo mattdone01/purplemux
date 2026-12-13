@@ -3,6 +3,7 @@ import dayjs from 'dayjs';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import type { ICodexProviderStats, ICodexHistoryEntry } from '@/lib/stats/jsonl-parser-codex';
 import type { IGrokUsageSummary } from '@/lib/stats/grok-usage';
+import type { IAgyUsageSummary } from '@/lib/stats/agy-usage';
 import type { IOverviewResponse, ISessionStats, IStatsCache, TStatsProvider } from '@/types/stats';
 
 const TODAY = dayjs().format('YYYY-MM-DD');
@@ -138,12 +139,31 @@ const grokUsage = (): IGrokUsageSummary => ({
 
 const EMPTY_GROK: IGrokUsageSummary = { sessions: [], messageTimestamps: [] };
 
+const agyUsage = (): IAgyUsageSummary => ({
+  sessions: [
+    {
+      sessionId: 'agy-1',
+      startedAt: NOW_ISO,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 300,
+      outputTokens: 80,
+      cacheReadTokens: 1000,
+      cacheCreationTokens: 0,
+      cost: 0.09,
+      costUsd: 0.09,
+      messageCount: 1,
+    },
+  ],
+  messageTimestamps: [NOW_MS],
+});
+
 const state = vi.hoisted(() => ({
   statsCache: null as unknown,
   codexSessions: [] as unknown[],
   codexHistory: [] as unknown[],
   codexStats: null as unknown,
   grokUsage: null as unknown,
+  agyUsage: null as unknown,
 }));
 
 vi.mock('@/lib/stats/stats-cache', () => ({
@@ -158,6 +178,10 @@ vi.mock('@/lib/stats/jsonl-parser-codex', () => ({
 
 vi.mock('@/lib/stats/grok-usage', () => ({
   readGrokUsage: async () => state.grokUsage,
+}));
+
+vi.mock('@/lib/stats/agy-usage', () => ({
+  readAgyUsage: async () => state.agyUsage,
 }));
 
 const { default: handler } = await import('@/pages/api/stats/overview');
@@ -195,7 +219,7 @@ const callOverview = async (period: string): Promise<IOverviewResponse> => {
   return response.body;
 };
 
-const PROVIDERS: TStatsProvider[] = ['claude', 'codex', 'grok'];
+const PROVIDERS: TStatsProvider[] = ['claude', 'codex', 'grok', 'agy'];
 
 const sumBy = (body: IOverviewResponse, field: keyof IOverviewResponse['byProvider']['claude']): number =>
   PROVIDERS.reduce((sum, provider) => sum + body.byProvider[provider][field], 0);
@@ -210,6 +234,7 @@ beforeEach(() => {
   state.codexHistory = codexHistory();
   state.codexStats = { daily: [], totals: { tokens: 0, tokensWithCached: 0, sessions: 0, cachedInputTokens: 0 }, extras: null, sessions: codexSessionStats() };
   state.grokUsage = grokUsage();
+  state.agyUsage = agyUsage();
 });
 
 describe('buildOverview byProvider', () => {
@@ -247,7 +272,7 @@ describe('GET /api/stats/overview byProvider', () => {
     it(`splits the headline scalars across the three providers for period=${period}`, async () => {
       const body = await callOverview(period);
 
-      expect(Object.keys(body.byProvider).sort()).toEqual(['claude', 'codex', 'grok']);
+      expect(Object.keys(body.byProvider).sort()).toEqual(['agy', 'claude', 'codex', 'grok']);
       for (const provider of PROVIDERS) {
         expect(Object.keys(body.byProvider[provider]).sort()).toEqual([
           'cacheCreationTokens', 'cacheReadTokens', 'inputTokens', 'messages', 'outputTokens', 'sessions', 'totalCost',

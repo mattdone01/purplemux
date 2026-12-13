@@ -31,7 +31,7 @@ const FLAG_CLASS: Record<string, string> = {
 const FLAG_TEXT: Record<string, string> = { stall: 'text-ui-red', unanswered: 'text-ui-amber', 'waiting-long': 'text-ui-amber' };
 const FLAG_BORDER: Record<string, string> = { stall: 'border-l-ui-red/50', unanswered: 'border-l-ui-amber/50', 'waiting-long': 'border-l-ui-amber/50' };
 const WAIT_LABEL: Record<string, string> = { watch: 'watch', job: 'job', background: 'background tasks' };
-const PROVIDER_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok' };
+const PROVIDER_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok', agy: 'Antigravity' };
 
 const label = (map: Record<string, string>, token: string): string => (Object.hasOwn(map, token) ? map[token] : 'other');
 

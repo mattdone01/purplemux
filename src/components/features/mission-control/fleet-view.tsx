@@ -10,6 +10,7 @@ import {
   providerLabel, roleLabel, tierLabel, usd,
 } from '@/components/features/mission-control/fleet-model';
 import { formatTokenCount } from '@/lib/claude-tokens';
+import useMissionSwrCache from '@/hooks/use-mission-swr-cache';
 import { cn } from '@/lib/utils';
 import type {
   IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IGhPaused, IGhRepoRow, IMoney, IRunnerPoolView, TFleetSection,
@@ -312,9 +313,11 @@ export interface IFleetViewContentProps {
   /** The answer's own time: every age on the face is measured from it. */
   now: number;
   onRetry: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
-export const FleetViewContent = ({ view, loading, error, now, onRetry }: IFleetViewContentProps) => {
+export const FleetViewContent = ({ view, loading, error, now, onRetry, onRefresh, refreshing = false }: IFleetViewContentProps) => {
   if (!view && loading) {
     return <div className="space-y-3" data-fleet-state="loading"><Skeleton className="h-16 w-full" /><Skeleton className="h-48 w-full" /></div>;
   }
@@ -329,7 +332,15 @@ export const FleetViewContent = ({ view, loading, error, now, onRetry }: IFleetV
   return (
     <div className="space-y-4" data-fleet-state="data">
       {error && <p className="text-sm text-ui-red">Live refresh failed: {error}. Showing the last answer.</p>}
-      <HeadlineStrip headline={view.headline} />
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1"><HeadlineStrip headline={view.headline} /></div>
+        {onRefresh && (
+          <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={refreshing} aria-label="Refresh fleet view" className="shrink-0">
+            <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+            Refresh
+          </Button>
+        )}
+      </div>
       <Frame id="pool" title="CI runner pool (EC2, Dev)" readAt={readAtOf(view.pool)} now={now}>
         {view.pool.state === 'read' ? <PoolSection pool={view.pool} idleSince={view.idleSince} now={now} /> : <NotRead section={view.pool} onRetry={onRetry} />}
       </Frame>
@@ -390,18 +401,27 @@ export const shownFleetError = (failure: IRetryFailure | null, data: IFleetCostV
   return error instanceof Error ? error.message : String(error);
 };
 
+const FLEET_CACHE_MAX_AGE_MS = 10 * 60_000;
+
 const FleetView = () => {
-  const { data, error, isLoading, mutate } = useSWR<IFleetCostView>(FLEET_URL, readFleet, {
-    refreshInterval: FLEET_REFRESH_MS, refreshWhenHidden: false, revalidateOnFocus: true,
+  const { data, error, isLoading, isValidating, mutate } = useSWR<IFleetCostView>(FLEET_URL, readFleet, {
+    refreshInterval: FLEET_REFRESH_MS,
+    refreshWhenHidden: false,
+    revalidateOnFocus: true,
+    dedupingInterval: 15_000,
+    keepPreviousData: true,
   });
+  useMissionSwrCache('fleet-view', data, mutate, FLEET_CACHE_MAX_AGE_MS, 30_000);
   const [retryFailure, setRetryFailure] = useState<IRetryFailure | null>(null);
   const retry = async () => {
     setRetryFailure(await retryFleet(() => readFleet(`${FLEET_URL}?refresh=1`), (fresh) => mutate(fresh, { revalidate: false }), data));
   };
   return (
     <FleetViewContent
-      view={data} loading={isLoading} error={shownFleetError(retryFailure, data, error)} now={data?.generatedAt ?? 0}
+      view={data} loading={isLoading && !data} error={shownFleetError(retryFailure, data, error)} now={data?.generatedAt ?? 0}
       onRetry={() => { void retry(); }}
+      onRefresh={() => { void mutate(); }}
+      refreshing={isValidating}
     />
   );
 };

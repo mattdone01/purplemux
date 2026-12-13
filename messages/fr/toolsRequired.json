@@ -33,5 +33,11 @@
   "grokNotLoggedInTitle": "Grok Build is not signed in",
   "grokNotLoggedInDescription": "Run `grok login` on this machine, or `grok login --device-auth` when there is no browser on the box.",
   "grokLabel": "Grok",
-  "grokOptional": "facultatif"
+  "grokOptional": "facultatif",
+  "agyMissingTitle": "Antigravity CLI is not installed",
+  "agyMissingDescription": "Install Antigravity CLI (agy) under ~/.local/bin/agy or on PATH.",
+  "agyNotLoggedInTitle": "Antigravity CLI is not signed in",
+  "agyNotLoggedInDescription": "Run `agy` interactively on this machine to complete Google OAuth sign-in.",
+  "agyLabel": "Antigravity",
+  "agyOptional": "facultatif"
 }

@@ -512,6 +512,15 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
       durationMs: 8000,
     });
   }
+  if (hookResult.agyHookInstallFailed) {
+    enqueueSystemToast({
+      type: 'system-toast',
+      key: 'agyHookInstallFailed',
+      variant: 'warning',
+      message: 'Antigravity hook installation failed. State detection may be inaccurate.',
+      durationMs: 8000,
+    });
+  }
   getCliToken();
   const { workspaces } = await getWorkspaces();
   await writeAllWorkspacePrompts(workspaces);

@@ -17,7 +17,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(400).json({ error: 'tabId is required' });
   }
 
-  if (panelType !== 'claude-code' && panelType !== 'grok-cli') {
+  if (panelType !== 'claude-code' && panelType !== 'grok-cli' && panelType !== 'agy-cli') {
     return res.status(400).json({ error: 'An explicit non-Codex agent type is required' });
   }
   const manager = getStatusManager();

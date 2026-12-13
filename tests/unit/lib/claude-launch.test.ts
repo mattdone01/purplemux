@@ -375,8 +375,8 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     }
     expect(source.match(/fetchClaudeLaunchCommand\(/g)).toHaveLength(1);
     expect(source).not.toContain("sendStdin('/exit");
-    // Grok's command is the one left here.
-    expect(source.match(/endStdin\(`/g)).toHaveLength(1);
+    // Grok's and Agy's commands are the two left here.
+    expect(source.match(/endStdin\(`/g)).toHaveLength(2);
     expect(source).not.toContain('waiting-agent-restarts');
   });
 

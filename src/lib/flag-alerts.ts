@@ -417,7 +417,7 @@ export const pauseFlagAlerts = (state: IFlagAlertState): void => {
 };
 
 const toAlertProvider = (providerId: string | null): TAlertProviderId =>
-  providerId === 'codex' || providerId === 'grok' ? providerId : 'claude';
+  providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : 'claude';
 
 export type TFlagTarget =
   | { ok: true; row: IFleetRow }

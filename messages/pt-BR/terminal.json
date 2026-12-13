@@ -177,5 +177,11 @@
   "programClipboardBlocked": "Um programa em um painel pediu para copiar texto. Bloqueado. Para ser perguntado sempre, ative Configurações › Terminal › Pedidos de área de transferência de programas.",
   "programClipboardTooLarge": "Um programa pediu para copiar mais de {max, number} caracteres. Bloqueado.",
   "programClipboardFailed": "Não foi possível copiar para a área de transferência",
-  "copySelectionMismatch": "Não copiado: o texto copiado não correspondia à seleção na tela."
+  "copySelectionMismatch": "Não copiado: o texto copiado não correspondia à seleção na tela.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

@@ -15,6 +15,7 @@ import {
 import type { ISectionAge } from '@/components/features/mission-control/board-model';
 import { BoardAnswersLine } from '@/components/features/mission-control/receipt-faces';
 import useWorkspaceStore from '@/hooks/use-workspace-store';
+import useMissionSwrCache from '@/hooks/use-mission-swr-cache';
 import { stageLabel, trendLabel } from '@/lib/constraint-labels';
 import { curatorTaskName } from '@/lib/curator-tasks';
 import { cn } from '@/lib/utils';
@@ -38,7 +39,13 @@ const readJson = async <T,>(url: string): Promise<T> => {
   return response.json() as Promise<T>;
 };
 
-const POLL = { refreshInterval: BOARD_REFRESH_MS, refreshWhenHidden: false, revalidateOnFocus: true } as const;
+const BOARD_CACHE_MAX_AGE_MS = 10 * 60_000;
+const POLL = {
+  refreshInterval: BOARD_REFRESH_MS, refreshWhenHidden: false,
+  revalidateOnFocus: true,
+  dedupingInterval: 15_000,
+  keepPreviousData: true,
+} as const;
 
 const DAY_MS = 86_400_000;
 
@@ -399,12 +406,14 @@ const OwnerBoard = () => {
   const [selected, setSelected] = useState<string | null>(null);
   const pulse = useSWR<IMissionPulseListResponse>(PULSE_URL, readJson, POLL);
   const board = useSWR<IMissionBoardListResponse>(BOARD_URL, readJson, POLL);
+  useMissionSwrCache('owner-board:pulse', pulse.data, pulse.mutate, BOARD_CACHE_MAX_AGE_MS, BOARD_REFRESH_MS);
+  useMissionSwrCache('owner-board:board', board.data, board.mutate, BOARD_CACHE_MAX_AGE_MS, BOARD_REFRESH_MS);
   const names = Object.fromEntries(workspaces.map((workspace) => [workspace.id, workspace.name]));
   // The server's read time is the board's clock: ages read against the answer, not the browser's clock.
   const now = Math.max(0, ...(pulse.data?.pulses ?? []).map((p) => p.generatedAt), ...(board.data?.boards ?? []).map((b) => b.generatedAt + b.ageMs));
   return (
     <OwnerBoardContent pulses={pulse.data} boards={board.data} pulseError={errorText(pulse.error)} boardError={errorText(board.error)}
-      loading={pulse.isLoading || board.isLoading} names={names} selected={selected} onSelect={setSelected}
+      loading={(pulse.isLoading && !pulse.data) || (board.isLoading && !board.data)} names={names} selected={selected} onSelect={setSelected}
       onRetry={() => { void pulse.mutate(); void board.mutate(); }} now={now} />
   );
 };

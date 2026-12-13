@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { broadcastMissionUpdate } from '@/lib/mission-control-broadcast';
 import { getMissionControlStore } from '@/lib/mission-control-store';
 import {
   requireMissionHumanSession,
@@ -31,6 +32,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     });
     // A keep-or-strike answer on an order the curator filed is applied by the server (story 23), after the answer is stored.
     if (!result.replayed) {
+      broadcastMissionUpdate({ cursor: result.cursor, workspaceId: result.item?.workspaceId, itemId });
       void import('@/lib/curator-routing-service').then((m) => m.curatorOnMissionAnswer(result.item, result.answer, Date.now()))
         .catch((err: unknown) => log.warn(`curator answer hook failed: ${err instanceof Error ? err.message : String(err)}`));
     }

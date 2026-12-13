@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, CheckCircle2, Clock3, RefreshCw } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, AlertTriangle, ArrowUpRight, CheckCircle2, Clock3, RefreshCw } from 'lucide-react';
 import useSWR from 'swr';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import useWorkspaceStore from '@/hooks/use-workspace-store';
+import useMissionSwrCache from '@/hooks/use-mission-swr-cache';
 import { createMissionSubmissionId } from '@/components/features/mission-control/mission-control-utils';
 import type { IGrantee } from '@/types/grant';
 import type { IPortfolioImpact, IPortfolioSnapshot } from '@/types/portfolio';
@@ -17,9 +18,14 @@ const age = (at: number, now: number): string => {
 const responseBody = async (response: Response): Promise<{ error?: string }> =>
   response.json().catch(() => ({ error: response.statusText || 'Request failed' }));
 
-const readPortfolio = async (resolvedBefore: string | null): Promise<IPortfolioSnapshot> => {
-  const url = resolvedBefore ? `/api/mission-control/portfolio?resolvedBefore=${encodeURIComponent(resolvedBefore)}`
-    : '/api/mission-control/portfolio';
+export const PORTFOLIO_URL = '/api/mission-control/portfolio';
+export const PORTFOLIO_REFRESH_MS = 15_000;
+const PORTFOLIO_CACHE_MAX_AGE_MS = 10 * 60_000;
+
+const portfolioUrl = (resolvedBefore: string | null): string =>
+  resolvedBefore ? `${PORTFOLIO_URL}?resolvedBefore=${encodeURIComponent(resolvedBefore)}` : PORTFOLIO_URL;
+
+const readPortfolio = async (url: string): Promise<IPortfolioSnapshot> => {
   const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error((await responseBody(response)).error || 'Portfolio unavailable');
   return response.json() as Promise<IPortfolioSnapshot>;
@@ -175,19 +181,25 @@ export const PortfolioBoardContent = ({ snapshot, priorityFilter, onPriorityFilt
 
 const PortfolioBoard = () => {
   const workspaces = useWorkspaceStore((state) => state.workspaces);
-  const { data: grantees, error: managersError, mutate: refreshManagers } = useSWR('/api/mission-control/portfolio-managers', readManagers);
-  const [snapshot, setSnapshot] = useState<IPortfolioSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    data: grantees,
+    error: managersError,
+    mutate: refreshManagers,
+  } = useSWR('/api/mission-control/portfolio-managers', readManagers, {
+    dedupingInterval: 30_000,
+    revalidateOnFocus: true,
+    keepPreviousData: true,
+  });
+  useMissionSwrCache('portfolio-managers', grantees, refreshManagers, PORTFOLIO_CACHE_MAX_AGE_MS, 30_000);
+
+  const [actionError, setActionError] = useState<string | null>(null);
   const [managerKey, setManagerKey] = useState('');
   const [workspaceIds, setWorkspaceIds] = useState<string[]>([]);
   const [editing, setEditing] = useState(false);
   const [priorityFilter, setPriorityFilter] = useState<'all' | 'top'>('all');
   const [showResolved, setShowResolved] = useState(false);
   const [resolvedBefore, setResolvedBefore] = useState<string | null>(null);
-  const currentCursor = useRef(resolvedBefore);
-  const requestSequence = useRef(0);
-  const changeResolvedPage = (next: string | null) => { currentCursor.current = next; setResolvedBefore(next); };
+  const changeResolvedPage = (next: string | null) => { setResolvedBefore(next); };
   const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [actionIds, setActionIds] = useState<Record<string, string>>({});
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -196,26 +208,25 @@ const PortfolioBoard = () => {
   const [milestoneRequests, setMilestoneRequests] = useState<Record<string,
     { eventId: string; observedAt: number; stage: 'merged' | 'deployed' | 'verified'; evidence: string }>>({});
 
-  const refresh = useCallback(async () => {
-    const cursor = resolvedBefore;
-    const sequence = ++requestSequence.current;
-    try {
-      const next = await readPortfolio(cursor);
-      if (sequence !== requestSequence.current || cursor !== currentCursor.current) return;
-      setSnapshot(next);
-      setError(null);
-    } catch (failure) {
-      if (sequence !== requestSequence.current || cursor !== currentCursor.current) return;
-      setSnapshot(null);
-      setError(failure instanceof Error ? failure.message : 'Portfolio unavailable');
-    } finally { if (sequence === requestSequence.current && cursor === currentCursor.current) setLoading(false); }
-  }, [resolvedBefore]);
+  const swrKey = portfolioUrl(resolvedBefore);
+  const {
+    data: snapshot,
+    error: loadError,
+    isLoading,
+    isValidating,
+    mutate: mutatePortfolio,
+  } = useSWR<IPortfolioSnapshot>(swrKey, readPortfolio, {
+    refreshInterval: PORTFOLIO_REFRESH_MS,
+    refreshWhenHidden: false,
+    revalidateOnFocus: true,
+    dedupingInterval: 5_000,
+    keepPreviousData: true,
+  });
+  useMissionSwrCache(resolvedBefore === null ? 'portfolio' : null, snapshot, mutatePortfolio, PORTFOLIO_CACHE_MAX_AGE_MS, PORTFOLIO_REFRESH_MS);
 
-  useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 5_000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  const refresh = async () => {
+    await mutatePortfolio();
+  };
 
   useEffect(() => {
     if (!snapshot || editing) return;
@@ -229,26 +240,26 @@ const PortfolioBoard = () => {
       && workspace.orchestration?.enabled && workspace.orchestration.orchestratorTabId === grantee.tabId)) ?? [], [grantees, workspaces]);
 
   const mutate = async (body: unknown, method: 'PUT' | 'POST') => {
-    const response = await fetch('/api/mission-control/portfolio', { method,
+    const response = await fetch(PORTFOLIO_URL, { method,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!response.ok) throw new Error((await responseBody(response)).error || 'Portfolio action failed');
-    await refresh();
+    await mutatePortfolio();
   };
 
   const saveSelection = async () => {
     const slash = managerKey.indexOf('/');
     if (slash < 0) return;
-    setPendingId('scope'); setError(null);
+    setPendingId('scope'); setActionError(null);
     try {
       await mutate({ managerWorkspaceId: managerKey.slice(0, slash), managerTabId: managerKey.slice(slash + 1), workspaceIds }, 'PUT');
       changeResolvedPage(null);
       setEditing(false);
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Scope could not be saved'); }
+    } catch (failure) { setActionError(failure instanceof Error ? failure.message : 'Scope could not be saved'); }
     finally { setPendingId(null); }
   };
 
   const submit = async (impact: IPortfolioImpact, kind: 'acknowledge' | 'assign') => {
-    setPendingId(impact.id); setError(null);
+    setPendingId(impact.id); setActionError(null);
     try {
       const actionId = actionIds[impact.id] ?? createMissionSubmissionId();
       if (kind === 'assign' && !actionIds[impact.id]) setActionIds((current) => ({ ...current, [impact.id]: actionId }));
@@ -260,7 +271,7 @@ const PortfolioBoard = () => {
         setDecisions((current) => ({ ...current, [impact.id]: '' }));
         setActionIds((current) => { const next = { ...current }; delete next[impact.id]; return next; });
       }
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Action failed'); }
+    } catch (failure) { setActionError(failure instanceof Error ? failure.message : 'Action failed'); }
     finally { setPendingId(null); }
   };
 
@@ -271,18 +282,21 @@ const PortfolioBoard = () => {
     const request = previous?.stage === stage && previous.evidence === evidence
       ? previous : { eventId: createMissionSubmissionId(), observedAt: Date.now(), stage, evidence };
     setMilestoneRequests((current) => ({ ...current, [impact.id]: request }));
-    setPendingId(impact.id); setError(null);
+    setPendingId(impact.id); setActionError(null);
     try {
       await mutate({ type: 'milestone', ...request, workspaceId: impact.workspaceId, runId: impact.runId }, 'POST');
       setMilestoneEvidence((current) => ({ ...current, [impact.id]: '' }));
       setMilestoneRequests((current) => { const next = { ...current }; delete next[impact.id]; return next; });
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Milestone could not be confirmed'); }
+    } catch (failure) { setActionError(failure instanceof Error ? failure.message : 'Milestone could not be confirmed'); }
     finally { setPendingId(null); }
   };
 
+  const readError = loadError ? (loadError instanceof Error ? loadError.message : 'Portfolio unavailable') : null;
+  const loading = isLoading && !snapshot;
+
   return <div className="mx-auto w-full max-w-[1440px] space-y-5 px-3 py-5 sm:px-5 lg:px-8">
     <div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-xl font-semibold">Portfolio board</h1><p className="text-sm text-muted-foreground">A release view for the selected Scrum Master. Saved scope gives its manager tab read access to selected workspaces.</p></div>
-      <Button size="sm" variant="outline" onClick={() => { void refresh(); void refreshManagers(); }}><RefreshCw className="mr-1 h-3.5 w-3.5" /> Refresh</Button></div>
+      <Button size="sm" variant="outline" disabled={isValidating} onClick={() => { void refresh(); void refreshManagers(); }}><RefreshCw className={`mr-1 h-3.5 w-3.5${isValidating ? ' animate-spin' : ''}`} /> Refresh</Button></div>
     <Card className="shadow-none"><CardContent className="space-y-3 p-4"><div><h2 className="text-sm font-semibold">Managed scope</h2><p className="text-xs text-muted-foreground">Choose the current manager tab and workspaces it supervises. Save scope to authorize its reads. Cross-workspace work requests go through each workspace orchestrator.</p></div>
       <div className="grid gap-3 sm:grid-cols-[minmax(200px,1fr)_2fr_auto]"><label className="space-y-1 text-xs">Manager tab
         <select aria-label="Manager tab" className="w-full rounded border bg-background px-2 py-2" value={managerKey} onChange={(event) => { setManagerKey(event.target.value); setEditing(true); }}><option value="">Choose a coordinator</option>{managers.map((manager) => <option key={`${manager.workspaceId}/${manager.tabId}`} value={`${manager.workspaceId}/${manager.tabId}`}>{manager.name || manager.tabId} · {manager.workspaceName}</option>)}</select></label>
@@ -291,7 +305,14 @@ const PortfolioBoard = () => {
       {!grantees && !managersError && <p className="text-xs text-muted-foreground">Loading eligible manager tabs…</p>}
       {managersError && <p role="alert" className="text-xs text-ui-red">Manager tabs unavailable. Refresh to retry.</p>}
     </CardContent></Card>
-    {error && <p role="alert" className="rounded border border-ui-red/30 bg-ui-red/5 p-3 text-sm text-ui-red">{error}</p>}
+    {actionError && <p role="alert" className="rounded border border-ui-red/30 bg-ui-red/5 p-3 text-sm text-ui-red">{actionError}</p>}
+    {readError && snapshot && (
+      <p role="status" className="flex items-start gap-2 rounded-md border border-ui-red/20 bg-ui-red/5 px-3 py-2 text-sm text-ui-red">
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+        <span className="min-w-0 break-words">Live refresh failed: {readError}. Showing the last answer.</span>
+      </p>
+    )}
+    {readError && !snapshot && <p role="alert" className="rounded border border-ui-red/30 bg-ui-red/5 p-3 text-sm text-ui-red">{readError}</p>}
     {loading ? <p className="rounded border border-dashed p-8 text-center text-sm text-muted-foreground">Loading portfolio coverage and blockers…</p>
       : !snapshot ? <p className="rounded border border-dashed p-8 text-center text-sm text-muted-foreground">Portfolio unavailable. Retry after the storage or connection error is fixed.</p>
         : snapshot.selection === null ? <p className="rounded border border-dashed p-8 text-center text-sm text-muted-foreground">Choose a manager and managed workspaces to begin. No portfolio is assumed.</p>

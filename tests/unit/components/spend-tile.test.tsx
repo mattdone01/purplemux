@@ -14,7 +14,7 @@ const view = (overrides: Partial<ISpendView> = {}): ISpendView => ({
   totals: spendRow('total', { label: 'Total', totalTokens: 12_400_000, sidechainTokens: 3_100_000, costUsd: 42.5, cacheReadCostUsd: 17 }),
   rows: ['tab-1', 'tab-2', 'tab-3', 'tab-4', 'tab-5', 'tab-6'].map((key) => spendRow(key)),
   unattributed: spendRow('unattributed', { label: 'Not bound to a tab', totalTokens: 900_000 }),
-  dayBasis: { claude: 'message', codex: 'session-start', grok: 'session-start' },
+  dayBasis: { claude: 'message', codex: 'session-start', grok: 'session-start', agy: 'session-start' },
   index: { state: 'ready', filesIndexed: 10, filesTotal: 10, indexedThrough: Date.parse('2026-10-26T10:00:00Z') },
   ...overrides,
 });

@@ -396,12 +396,12 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
   it('installHookScripts writes the four scripts, and a second run changes nothing', async () => {
     const target = path.join(dir, 'install');
     const first = await installHookScripts(target);
-    expect(first.map((f) => path.basename(f.path))).toEqual(['status-hook.sh', 'statusline.sh', 'codex-hook.sh', 'grok-hook.sh']);
+    expect(first.map((f) => path.basename(f.path))).toEqual(['status-hook.sh', 'statusline.sh', 'codex-hook.sh', 'grok-hook.sh', 'agy-hook.sh']);
     expect(first.every((f) => f.changed)).toBe(true);
     expect(fs.readFileSync(path.join(target, 'status-hook.sh'), 'utf-8')).toBe(HOOK_SCRIPT_CONTENT);
     expect(fs.statSync(path.join(target, 'codex-hook.sh')).mode & 0o777).toBe(0o700);
     expect((await installHookScripts(target)).some((f) => f.changed)).toBe(false);
-    expect(fs.readdirSync(target).sort()).toEqual(['codex-hook.sh', 'grok-hook.sh', 'status-hook.sh', 'statusline.sh']);
+    expect(fs.readdirSync(target).sort()).toEqual(['agy-hook.sh', 'codex-hook.sh', 'grok-hook.sh', 'status-hook.sh', 'statusline.sh']);
   });
 
   it('scripts/install-hook-scripts.sh renders this checkout\'s scripts into --dir', () => {
@@ -413,7 +413,7 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
     });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout.trim().split('\n')).toEqual(
-      ['status-hook.sh', 'statusline.sh', 'codex-hook.sh', 'grok-hook.sh'].map((name) => `WROTE ${path.join(target, name)}`),
+      ['status-hook.sh', 'statusline.sh', 'codex-hook.sh', 'grok-hook.sh', 'agy-hook.sh'].map((name) => `WROTE ${path.join(target, name)}`),
     );
     expect(fs.readFileSync(path.join(target, 'grok-hook.sh'), 'utf-8')).toBe(GROK_HOOK_SCRIPT_CONTENT);
     expect(fs.existsSync(path.join(home, '.purplemux', 'status-hook.sh'))).toBe(false);

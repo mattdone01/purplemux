@@ -36,6 +36,8 @@ vi.mock('@/lib/auth', () => ({
   MAX_AGE: 7 * 86400,
   verifySessionToken: async (token: string) =>
     (token === VALID_COOKIE ? { sub: 'human', exp: Math.floor(Date.now() / 1000) + 7 * 86400 } : null),
+  sessionActorFromPayload: (payload: { sub?: unknown } | null | undefined) =>
+    (typeof payload?.sub === 'string' && payload.sub ? payload.sub : null),
   signSessionToken: async () => 'fresh-jwt',
   buildCookieHeader: (token: string) => `session-token=${token}`,
 }));

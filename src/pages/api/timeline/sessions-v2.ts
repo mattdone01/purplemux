@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { listAllCodexSessions } from '@/lib/codex-session-list';
 import { listAllGrokSessions, readGrokSummary } from '@/lib/providers/grok/session-store';
+import { listAllAgySessions, readAgySummary } from '@/lib/providers/agy/session-store';
 import { parseSessionMeta } from '@/lib/session-list';
 import { buildSessionKey, GLOBAL_SESSION_SCOPE } from '@/lib/session-key';
 import { listClaudeTranscripts, type TSessionProvider } from '@/lib/session-resolver';
@@ -162,6 +163,32 @@ const grokCandidates = async (workspaceId: string | null): Promise<ICandidate[]>
   return candidates.filter((candidate): candidate is ICandidate => candidate !== null);
 };
 
+const agyCandidates = async (
+  workspaceId: string | null,
+  scopes: ISessionScope[],
+): Promise<ICandidate[]> => {
+  const refs = await listAllAgySessions();
+  const candidates = await Promise.all(refs.map(async (ref): Promise<ICandidate | null> => {
+    const scope = sessionScopeFor({ provider: 'agy', scopes, cwd: ref.cwd });
+    if (scope.workspaceId !== workspaceId) return null;
+    const summary = await readAgySummary(ref.sessionId);
+    const startedAt = summary?.createdAt ? Date.parse(summary.createdAt) : ref.lastActivityMs;
+    return {
+      provider: 'agy',
+      sessionId: ref.sessionId,
+      jsonlPath: ref.jsonlPath,
+      lastActivityMs: ref.lastActivityMs,
+      cwd: ref.cwd,
+      codex: {
+        startedAt: Number.isNaN(startedAt) ? ref.lastActivityMs : startedAt,
+        firstMessage: summary?.title ?? '',
+        turnCount: summary?.messageCount ?? 0,
+      },
+    };
+  }));
+  return candidates.filter((candidate): candidate is ICandidate => candidate !== null);
+};
+
 const summarize = async (
   candidate: ICandidate,
   workspaceId: string | null,
@@ -220,13 +247,14 @@ export const listSessionsV2 = async ({
   offset,
 }: ISessionsQuery): Promise<ISessionsPage> => {
   const scopes = await listSessionScopes();
-  const [claude, codex, grok] = await Promise.all([
+  const [claude, codex, grok, agy] = await Promise.all([
     claudeCandidates(workspaceId),
     codexCandidates(workspaceId, scopes),
     grokCandidates(workspaceId),
+    agyCandidates(workspaceId, scopes),
   ]);
 
-  const candidates = [...claude, ...codex, ...grok].sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  const candidates = [...claude, ...codex, ...grok, ...agy].sort((a, b) => b.lastActivityMs - a.lastActivityMs);
   const page = candidates.slice(offset, offset + limit);
   const summaries = await Promise.all(page.map((candidate) => summarize(candidate, workspaceId, scopes)));
   const sessions = summaries.filter((session): session is ISessionSummary => session !== null);

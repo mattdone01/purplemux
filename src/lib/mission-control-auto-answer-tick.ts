@@ -2,6 +2,7 @@ import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
 import { createLogger } from '@/lib/logger';
 import { AUTO_ANSWER_KEY, autoAnswerRefusal, parseAutoAnswerMinutes, type IAutoAnswerRule } from '@/lib/mission-control-auto-answer';
+import { broadcastMissionUpdate } from '@/lib/mission-control-broadcast';
 import { isMissionControlError } from '@/lib/mission-control-errors';
 import { getMissionControlStore, type MissionControlStore } from '@/lib/mission-control-store';
 import type { IFleetConfigValue } from '@/types/fleet-config';
@@ -78,6 +79,7 @@ export const runAutoAnswerPass = async (deps: IAutoAnswerDeps = defaultDeps): Pr
     try {
       const result = store.submitSystemAnswer(item.id, item.revision, rule, now);
       if (result.replayed) continue;
+      broadcastMissionUpdate({ cursor: result.cursor, workspaceId: item.workspaceId, itemId: item.id });
       outcomes.push({ itemId: item.id, workspaceId: item.workspaceId, answerId: result.answer.id });
       await deps.audit({
         event: 'attention-auto-answer',

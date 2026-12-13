@@ -32,6 +32,8 @@ import type { ITab } from '@/types/terminal';
 const log = createLogger('inbox');
 
 export const INBOX_TICK_MS = 2_000;
+/** Batch 7-day terminal-item retention pruning so quiet 2s ticks do not rewrite inbox.json one aged item at a time. */
+export const INBOX_PRUNE_INTERVAL_MS = 15 * 60_000;
 /** The longest the first tick waits for `firstTickAfter` (the boot drain of the hook spool, ADR-0020). */
 export const INBOX_FIRST_TICK_MAX_WAIT_MS = 10_000;
 
@@ -137,6 +139,7 @@ const NATIVE_PROMPT = 'native-prompt-active';
  */
 export class InboxDispatcher {
   private running: Promise<void> | null = null;
+  private lastPruneAt: number | null = null;
 
   constructor(private deps: IInboxDispatcherDeps) {}
 
@@ -173,15 +176,20 @@ export class InboxDispatcher {
     if (this.running) return;
     const run = (async () => {
       const now = this.deps.now();
-      const { due, messagesQueued } = await this.deps.mutate((state) => {
-        const swept = sweepInState(state, now);
+      const pruneDue = this.lastPruneAt === null || Math.abs(now - this.lastPruneAt) >= INBOX_PRUNE_INTERVAL_MS;
+      const { due, messagesQueued, pruned } = await this.deps.mutate((state) => {
+        let swept = sweepInState(state, now, { prune: pruneDue });
+        const didPrune = pruneDue || swept !== state;
+        // Piggyback retention pruning whenever another transition is already writing inbox.json.
+        if (!pruneDue && swept !== state) swept = sweepInState(swept, now, { prune: true });
         // The router reads which tab's inbox item has waited longer than its digest (F6 ruling, change 3).
         this.deps.window?.()?.setInboxHeads(windowHeads(swept, now));
         return {
           state: swept,
-          value: { due: dueItems(swept, now, this.wake), messagesQueued: swept.items.some(isUntypedMessage) },
+          value: { due: dueItems(swept, now, this.wake), messagesQueued: swept.items.some(isUntypedMessage), pruned: didPrune },
         };
       });
+      if (pruned) this.lastPruneAt = now;
       let todo = due;
       if (messagesQueued && this.deps.messageQueueEnabled && !(await this.deps.messageQueueEnabled().catch(() => true))) {
         const refused = await this.deps.mutate((state) => {

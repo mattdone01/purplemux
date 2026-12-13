@@ -17,7 +17,6 @@ import type { IRuntimePreflightResult } from '@/types/preflight';
 
 export type { TAgentInstallProvider };
 
-
 interface IInstallTarget {
   command: string;
   label: string;
@@ -71,6 +70,13 @@ export const useAgentInstallCheck = () => {
           confirmLabel: tc('close'),
         });
         return false;
+      case 'agy-not-logged-in':
+        setInstallPrompt({
+          title: t('agyNotLoggedInTitle'),
+          description: t('agyNotLoggedInDescription'),
+          confirmLabel: tc('close'),
+        });
+        return false;
       case 'codex-missing':
         setInstallPrompt({
           title: t('codexMissingTitle'),
@@ -83,6 +89,13 @@ export const useAgentInstallCheck = () => {
         setInstallPrompt({
           title: t('grokMissingTitle'),
           description: t('grokMissingDescription'),
+          confirmLabel: tc('close'),
+        });
+        return false;
+      case 'agy-missing':
+        setInstallPrompt({
+          title: t('agyMissingTitle'),
+          description: t('agyMissingDescription'),
           confirmLabel: tc('close'),
         });
         return false;

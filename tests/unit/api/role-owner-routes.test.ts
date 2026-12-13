@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PortfolioStore } from '@/lib/portfolio-store';
 import { ROLES, type TRole } from '@/lib/role-holders';
+import { ADVISOR_ROLE_KEY } from '@/lib/mission-owner-gate';
 import { GRANTABLE_KEYS } from '@/lib/role-grant';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
 
@@ -36,7 +37,7 @@ const grantRole = async (role: TRole): Promise<void> => {
   const store = new PortfolioStore(':memory:');
   (globalThis as { __ptPortfolioStore?: PortfolioStore }).__ptPortfolioStore = store;
   if (role === 'scrum-master') store.select('human-a', { managerWorkspaceId: 'ws-a', managerTabId: 'tab-h', workspaceIds: ['ws-a'] });
-  const key = ({ 'owner-chat': GRANTABLE_KEYS[0], deployer: GRANTABLE_KEYS[1] } as Partial<Record<TRole, string>>)[role];
+  const key = ({ 'owner-chat': GRANTABLE_KEYS[0], deployer: GRANTABLE_KEYS[1], advisor: ADVISOR_ROLE_KEY } as Partial<Record<TRole, string>>)[role];
   if (key) {
     // The state an owner's R7 answer leaves: the server wrote the key as itself.
     const { mutateFleetConfig, setValue } = await import('@/lib/fleet-config-store');

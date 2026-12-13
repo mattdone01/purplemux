@@ -13,7 +13,7 @@ const REFRESH_MS = 60_000;
 const TOP_TABS = 5;
 export const ALL_WORKSPACES = 'all';
 
-const PROVIDER_LABELS: Record<string, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok' };
+const PROVIDER_LABELS: Record<string, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok', agy: 'Antigravity' };
 
 const providerLabel = (providerId: ISpendRow['providerId']): string => {
   if (providerId === null) return 'Mixed';

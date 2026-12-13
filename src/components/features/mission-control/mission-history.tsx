@@ -13,6 +13,8 @@ import {
   itemStateLabel,
 } from '@/components/features/mission-control/answers-model';
 import { MissionReadError, ReadFailure, readMissionJson } from '@/components/features/mission-control/mission-thread';
+import useMissionSwrCache from '@/hooks/use-mission-swr-cache';
+import { subscribeMissionUpdates } from '@/lib/mission-control-cache';
 import type { IMissionHistoryResponse, IMissionHistoryRow, TMissionHistoryState } from '@/types/mission-control';
 
 // The History page of the Answers section (ADR-0051 §7): search, a state filter, 20 per page and "Older".
@@ -149,6 +151,8 @@ export const historyStateOf = (
   };
 };
 
+const HISTORY_CACHE_MAX_AGE_MS = 10 * 60_000;
+
 /** The History page: a new search or filter reads the first page; "Older" appends the next. A stale answer is dropped. */
 const MissionHistoryPage = () => {
   const [query, setQuery] = useState('');
@@ -156,7 +160,13 @@ const MissionHistoryPage = () => {
   const [filter, setFilter] = useState<TMissionHistoryState>('closed');
   const [olderPages, setOlderPages] = useState<IOlderPages | null>(null);
   const key = historyRequestUrl({ q: debounced, state: filter, before: null });
-  const first = useSWR<IMissionHistoryResponse>(key, readMissionJson, { revalidateOnFocus: false, keepPreviousData: false });
+  const first = useSWR<IMissionHistoryResponse>(key, readMissionJson, {
+    revalidateOnFocus: false,
+    keepPreviousData: false,
+    dedupingInterval: 10_000,
+  });
+  const cacheKey = !debounced.trim() && filter === 'closed' ? 'history:closed' : null;
+  useMissionSwrCache(cacheKey, first.data, first.mutate, HISTORY_CACHE_MAX_AGE_MS, 15_000);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(query), SEARCH_DEBOUNCE_MS);
@@ -164,6 +174,14 @@ const MissionHistoryPage = () => {
   }, [query]);
 
   const older = olderPages?.key === key ? olderPages : null;
+  const hasOlder = older !== null;
+  const { mutate: mutateFirst } = first;
+  useEffect(() => {
+    if (hasOlder) return;
+    return subscribeMissionUpdates(() => {
+      if (!document.hidden) void mutateFirst();
+    });
+  }, [hasOlder, mutateFirst]);
   const state = historyStateOf(first, older);
 
   const loadOlder = useCallback(async () => {

@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { AlertCircle, History, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react';
-import { aedtTime } from '@/components/features/mission-control/board-model';
+import { aedtClock, aedtTime } from '@/components/features/mission-control/board-model';
 import {
   closedAnswerLabel,
   historyPageUrl,
@@ -37,10 +37,12 @@ export const SectionHeading = ({
   title,
   count,
   description,
+  action,
 }: {
   title: string;
   count?: number | string;
   description: string;
+  action?: ReactNode;
 }) => (
   <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
     <div>
@@ -54,6 +56,7 @@ export const SectionHeading = ({
       </div>
       <p className="mt-1 text-xs text-muted-foreground">{description}</p>
     </div>
+    {action && <div className="flex items-center gap-2">{action}</div>}
   </div>
 );
 
@@ -244,16 +247,49 @@ const NeedsYouList = ({
   snapshot,
   drafts,
   focusItemId,
+  refreshing,
+  lastSyncedAt,
+  onRetry,
   onDraftChange,
   onAdoptCurrent,
   onSubmit,
-}: INeedsYouHandlers & { snapshot: IMissionSnapshot; focusItemId: string | null }) => {
+}: INeedsYouHandlers & {
+  snapshot: IMissionSnapshot;
+  focusItemId: string | null;
+  refreshing: boolean;
+  lastSyncedAt: number | null;
+  onRetry: () => void;
+}) => {
   const items = snapshot.items.filter(isMissionHumanInboxItem);
+  const syncedAt = lastSyncedAt ?? snapshot.generatedAt;
   return (
     <>
       {focusItemId && <FocusNotice snapshot={snapshot} focusItemId={focusItemId} open={items.some((item) => item.id === focusItemId)} />}
       <div id={HEADING_ID}>
-        <SectionHeading title={TITLE} count={items.length} description={DESCRIPTION} />
+        <SectionHeading
+          title={TITLE}
+          count={items.length}
+          description={DESCRIPTION}
+          action={(
+            <>
+              <span className="text-xs text-muted-foreground" data-mission-synced-at>
+                {refreshing ? 'Refreshing…' : `Updated ${aedtClock(syncedAt)}`}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onRetry}
+                disabled={refreshing}
+                aria-label="Refresh questions"
+                data-mission-refresh
+              >
+                <RefreshCw className={`h-3.5 w-3.5${refreshing ? ' animate-spin' : ''}`} />
+                Refresh
+              </Button>
+            </>
+          )}
+        />
       </div>
       <AnswersByClassStrip rows={snapshot.answersByClass} generatedAt={snapshot.generatedAt} />
       {items.length === 0 ? (
@@ -306,6 +342,7 @@ interface IMissionControlNeedsYouProps extends INeedsYouHandlers {
   unsupported: boolean;
   error: string | null;
   refreshing: boolean;
+  lastSyncedAt?: number | null;
   onRetry: () => void;
 }
 
@@ -315,6 +352,7 @@ const MissionControlNeedsYou = ({
   unsupported,
   error,
   refreshing,
+  lastSyncedAt = null,
   onRetry,
   focusItemId = null,
   ...handlers
@@ -329,7 +367,14 @@ const MissionControlNeedsYou = ({
             <span className="min-w-0 break-words">Live refresh failed: {error}. Showing the last confirmed snapshot.</span>
           </div>
         )}
-        <NeedsYouList snapshot={snapshot} focusItemId={focusItemId} {...handlers} />
+        <NeedsYouList
+          snapshot={snapshot}
+          focusItemId={focusItemId}
+          refreshing={refreshing}
+          lastSyncedAt={lastSyncedAt}
+          onRetry={onRetry}
+          {...handlers}
+        />
       </>
     );
   } else {

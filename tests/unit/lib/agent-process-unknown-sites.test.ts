@@ -10,7 +10,7 @@ const ROOT = path.resolve(__dirname, '../../..');
 
 /** The readers with a third answer, and the functions that hand it on: a provider's run state, Mission Control's target. */
 const READERS = [
-  'agentRunState', 'claudeRunState', 'codexRunState', 'findAgentProcess', 'getDescendantPids', 'grokRunState', 'observeMissionTarget', 'paneProcesses',
+  'agentRunState', 'agyRunState', 'claudeRunState', 'codexRunState', 'findAgentProcess', 'getDescendantPids', 'grokRunState', 'observeMissionTarget', 'paneProcesses',
   'processState', 'readChildPids', 'readProcChildren', 'resolveMissionTargetIdentity',
 ];
 
@@ -28,6 +28,7 @@ const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string
   'src/lib/providers/claude/index.ts': { names: { agentRunState: 1, claudeRunState: 2 }, onUnknown: 'handed on as it is' },
   'src/lib/providers/codex/index.ts': { names: { agentRunState: 1, codexRunState: 2 }, onUnknown: 'handed on as it is' },
   'src/lib/providers/grok/index.ts': { names: { agentRunState: 1, grokRunState: 2 }, onUnknown: 'handed on as it is' },
+  'src/lib/providers/agy/index.ts': { names: { agentRunState: 1, agyRunState: 2 }, onUnknown: 'handed on as it is' },
   'src/lib/providers/claude/session-detection.ts': {
     names: { agentRunState: 2, claudeRunState: 1, paneProcesses: 2, processState: 4, readChildPids: 2 },
     onUnknown: 'the run state or the session is unknown; a watch keeps its process',
@@ -38,6 +39,10 @@ const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string
   },
   'src/lib/providers/grok/session-detection.ts': {
     names: { agentRunState: 2, findAgentProcess: 2, grokRunState: 1, paneProcesses: 3, processState: 2 },
+    onUnknown: 'the run state or the session is unknown; a watch keeps its process',
+  },
+  'src/lib/providers/agy/session-detection.ts': {
+    names: { agentRunState: 2, agyRunState: 1, findAgentProcess: 2, paneProcesses: 3, processState: 2 },
     onUnknown: 'the run state or the session is unknown; a watch keeps its process',
   },
   'src/lib/providers/codex/launch-lifecycle.ts': {

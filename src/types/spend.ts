@@ -1,4 +1,4 @@
-export type TSpendProvider = 'claude' | 'codex' | 'grok';
+export type TSpendProvider = 'claude' | 'codex' | 'grok' | 'agy';
 export type TSpendBy = 'tab' | 'day' | 'model' | 'role' | 'workspace' | 'seat' | 'phase' | 'item';
 export type TSpendPeriod = 'today' | '7d' | '30d';
 /** harness-flow-loop 04: the phase of the ledger item a tab holds at the message's time; `other` = it held none. */
@@ -7,7 +7,7 @@ export type TSpendPhase = 'plan' | 'build' | 'review' | 'evaluate' | 'land' | 'c
 export type TSpendUnattributedReason = 'no-binding' | 'no-workspace' | 'no-message-time' | 'ledger-unreadable' | 'no-ledger-history' | 'no-held-item';
 
 /** Contract: architecture.md §4.5 (ADR-0030). */
-export interface ISpendRow { key: string; label: string; providerId: 'claude' | 'codex' | 'grok' | null;
+export interface ISpendRow { key: string; label: string; providerId: 'claude' | 'codex' | 'grok' | 'agy' | null;
   inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number;
   sidechainTokens: number; costUsd: number | null; unpricedTokens: number;
   /** Est. cost of the cache reads inside costUsd; null when nothing is priced or a priced Codex/Grok session cost cannot be split. */
@@ -24,7 +24,7 @@ export interface ISpendView { workspaceId: string | 'all'; from: string; to: str
    * (null: no item for the workspace). `ledgerReadable` false: ledger.sqlite could not be read, so no phase is known.
    */
   phaseBasis?: { slotMs: number; ledgerHorizon: number | null; ledgerReadable: boolean };
-  dayBasis: { claude: 'message'; codex: 'session-start'; grok: 'session-start' };
+  dayBasis: { claude: 'message'; codex: 'session-start'; grok: 'session-start'; agy: 'session-start' };
   index: { state: 'ready' | 'indexing' | 'unavailable'; filesIndexed: number; filesTotal: number;
            indexedThrough: number | null; error?: string } }
 

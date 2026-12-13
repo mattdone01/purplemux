@@ -2,7 +2,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { readEntriesBefore } from '@/lib/session-parser';
 import { readCodexEntriesBefore } from '@/lib/session-parser-codex';
 import { readGrokEntriesBefore } from '@/lib/session-parser-grok';
-import { isAllowedJsonlPathReal, isCodexJsonlPath, isGrokJsonlPath, transcriptSource } from '@/lib/path-validation';
+import { readAgyEntriesBefore } from '@/lib/session-parser-agy';
+import { isAgyJsonlPath, isAllowedJsonlPathReal, isCodexJsonlPath, isGrokJsonlPath, transcriptSource } from '@/lib/path-validation';
 import { READ_FAILED } from '@/lib/timeline-read-failure';
 
 const DEFAULT_LIMIT = 256;
@@ -44,6 +45,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   let result;
   if (isCodex) result = await readCodexEntriesBefore(source, beforeByte, limit, untilByte);
   else if (isGrokJsonlPath(jsonlPath)) result = await readGrokEntriesBefore(source, beforeByte, limit);
+  else if (isAgyJsonlPath(jsonlPath)) result = await readAgyEntriesBefore(source, beforeByte, limit);
   else result = await readEntriesBefore(source, beforeByte, limit);
   if (source.refused) return res.status(403).json({ error: 'Path not allowed' });
   if (source.failure) return res.status(503).json({ error: READ_FAILED, code: source.failure });

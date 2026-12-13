@@ -177,5 +177,11 @@
   "programClipboardBlocked": "Ein Programm in einem Bereich wollte Text kopieren. Blockiert. Für eine Abfrage bei jeder Anfrage: Einstellungen › Terminal › Zwischenablage-Anfragen von Programmen aktivieren.",
   "programClipboardTooLarge": "Ein Programm wollte mehr als {max, number} Zeichen kopieren. Blockiert.",
   "programClipboardFailed": "Kopieren in die Zwischenablage fehlgeschlagen",
-  "copySelectionMismatch": "Nicht kopiert: Der kopierte Text stimmte nicht mit der Auswahl auf dem Bildschirm überein."
+  "copySelectionMismatch": "Nicht kopiert: Der kopierte Text stimmte nicht mit der Auswahl auf dem Bildschirm überein.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

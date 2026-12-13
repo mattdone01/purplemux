@@ -12,7 +12,7 @@ export const observeOrchestrationRuntime = async (tab: ITab): Promise<TStrictRun
 
 /** Strict process identity, also used to attribute lifecycle acknowledgments. */
 export const observeOrchestrationProcess = async (tab: ITab): Promise<TStrictRuntimeObservation> => {
-  const provider = tab.panelType === 'claude-code' ? 'claude' : tab.panelType === 'codex-cli' ? 'codex' : tab.panelType === 'grok-cli' ? 'grok' : null;
+  const provider = tab.panelType === 'claude-code' ? 'claude' : tab.panelType === 'codex-cli' ? 'codex' : tab.panelType === 'grok-cli' ? 'grok' : tab.panelType === 'agy-cli' ? 'agy' : null;
   if (!provider) return { state: 'unknown', reason: 'candidate is not an agent tab' };
   // A remote tab's process lives on its host: observed there, never through a local pid (ADR-0022).
   if (tab.host) return observeRemoteProviderProcess(tab.sessionName, provider);

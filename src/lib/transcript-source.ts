@@ -19,6 +19,11 @@ export type TTranscriptNext =
   | { rewritten: false; data: Buffer; end: number; size: number }
   | { rewritten: true; size: number };
 
+/** What `nextChunks` read: the end offset and size of the streamed delta, or that the file was rewritten. */
+export type TTranscriptNextChunks =
+  | { rewritten: false; end: number; size: number }
+  | { rewritten: true; size: number };
+
 export interface ITranscriptSource {
   /** The path the source reads, as the caller named it. */
   readonly path: string;
@@ -65,6 +70,12 @@ export interface ITranscriptSource {
    * read there: a file truncated and written again under the same inode is caught even after it grows past `from`.
    */
   next(from: number): Promise<TTranscriptNext>;
+  /**
+   * Like `next(from)`, but streams the bytes past `from` in bounded tails (at most AGENT_TAIL_MAX_BYTES each)
+   * without buffering the whole delta in memory. Keeps the same rewrite check and updates the rewrite mark once
+   * all chunks are consumed.
+   */
+  nextChunks(from: number, onChunk: (chunk: Buffer) => void | Promise<void>): Promise<TTranscriptNextChunks>;
 }
 
 /**
@@ -137,6 +148,16 @@ interface IMark {
   at: number;
   bytes: Buffer;
 }
+
+/** Keeps the final REWRITE_CHECK_BYTES of `window + chunk` without copying the full delta buffer. */
+const appendRewriteWindow = (window: Buffer, chunk: Buffer): Buffer => {
+  if (chunk.length === 0) return window;
+  if (chunk.length >= REWRITE_CHECK_BYTES) {
+    return Buffer.from(chunk.subarray(chunk.length - REWRITE_CHECK_BYTES));
+  }
+  const keep = Math.min(window.length, REWRITE_CHECK_BYTES - chunk.length);
+  return keep === 0 ? Buffer.from(chunk) : Buffer.concat([window.subarray(window.length - keep), chunk]);
+};
 
 class TranscriptSource implements ITranscriptSource {
   private currentPin: IAgentFilePin | null;
@@ -253,17 +274,50 @@ class TranscriptSource implements ITranscriptSource {
       parts.push(more.data);
       end = more.end;
     }
-    const data = Buffer.concat(parts);
-    this.remember(from - k, Buffer.concat([head, data]));
+    const data = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    this.rememberWindow(end, appendRewriteWindow(head, data));
     return { rewritten: false, data, end, size: first.size };
+  }
+
+  async nextChunks(
+    from: number,
+    onChunk: (chunk: Buffer) => void | Promise<void>,
+  ): Promise<TTranscriptNextChunks> {
+    const k = Math.min(from, REWRITE_CHECK_BYTES);
+    const first = await this.tail(from - k, AGENT_TAIL_MAX_BYTES);
+    const head = first.data.subarray(0, k);
+    const known = this.mark?.at === from ? this.mark.bytes : null;
+    if (first.size < from || head.length < k || (known !== null && !head.equals(known))) {
+      this.mark = null;
+      return { rewritten: true, size: first.size };
+    }
+    let tailWindow: Buffer = Buffer.from(head);
+    const initial = first.data.subarray(k);
+    if (initial.length > 0) {
+      await onChunk(initial);
+      tailWindow = appendRewriteWindow(tailWindow, initial);
+    }
+    let end = first.end;
+    while (end < first.size) {
+      const more = await this.tail(end, Math.min(AGENT_TAIL_MAX_BYTES, first.size - end));
+      if (more.data.length === 0) break;
+      await onChunk(more.data);
+      tailWindow = appendRewriteWindow(tailWindow, more.data);
+      end = more.end;
+    }
+    this.rememberWindow(end, tailWindow);
+    return { rewritten: false, end, size: first.size };
   }
 
   /** Keeps the bytes before the end of a read that starts at `start`, when it reaches at least as far as the mark. */
   private remember(start: number, data: Buffer): void {
-    const end = start + data.length;
+    this.rememberWindow(start + data.length, data);
+  }
+
+  private rememberWindow(end: number, tailBytes: Buffer): void {
     const k = Math.min(end, REWRITE_CHECK_BYTES);
-    if (data.length < k || (this.mark !== null && end < this.mark.at)) return;
-    this.mark = { at: end, bytes: Buffer.from(data.subarray(data.length - k)) };
+    if (tailBytes.length < k || (this.mark !== null && end < this.mark.at)) return;
+    this.mark = { at: end, bytes: Buffer.from(tailBytes.subarray(tailBytes.length - k)) };
   }
 }
 
