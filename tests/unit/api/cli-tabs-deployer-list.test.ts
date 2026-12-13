@@ -26,6 +26,7 @@ vi.mock('@/lib/agent-availability', () => ({ checkAgentAvailabilityForPanelType:
 vi.mock('@/lib/agent-effort', () => ({ isValidReasoningForPanelType: vi.fn(), reasoningErrorForPanelType: vi.fn() }));
 vi.mock('@/lib/claude-command', () => ({ buildClaudeFlags: vi.fn(), isValidModelName: vi.fn() }));
 vi.mock('@/lib/providers/grok', () => ({ grokProvider: { buildLaunchCommand: vi.fn() } }));
+vi.mock('@/lib/providers/agy', () => ({ agyProvider: { buildLaunchCommand: vi.fn() } }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ getAllForClient: () => ({}) }) }));
 vi.mock('@/lib/agent-dispatch-policy', () => ({ checkAgentDispatchPolicy: vi.fn() }));
 vi.mock('@/lib/tab-token', () => ({ tabIdentityOf: vi.fn(() => 'launch') }));

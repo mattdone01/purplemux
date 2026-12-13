@@ -47,6 +47,7 @@ vi.mock('@/lib/claude-command', () => ({
 }));
 vi.mock('@/lib/providers/codex', () => ({ codexProvider: codex }));
 vi.mock('@/lib/providers/grok', () => ({ grokProvider: { buildLaunchCommand: vi.fn() } }));
+vi.mock('@/lib/providers/agy', () => ({ agyProvider: { buildLaunchCommand: vi.fn() } }));
 vi.mock('@/lib/status-manager', () => ({
   getStatusManager: () => ({ registerTab: vi.fn(), markAgentLaunch: vi.fn() }),
 }));
