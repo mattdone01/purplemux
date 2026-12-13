@@ -26,6 +26,8 @@ interface IStep {
   shellOverUnreadAgent?: true;
   /** What the screen half of the gate reads at this poll; absent means the caller passes no screen reader. */
   screen?: TComposerScreen | 'throws';
+  /** What the typed-text read of a `needs-input` tab answers at this poll; absent means no such reader. */
+  typed?: boolean | 'throws';
 }
 
 /**
@@ -36,13 +38,15 @@ const runReadiness = async (
   steps: (IStep | null)[],
   timeoutMs: number,
   gate: TSendGate = 'composer-ready',
-): Promise<{ result: TSendReadiness; sleeps: number[]; polls: number; screenReads: string[] }> => {
+): Promise<{ result: TSendReadiness; sleeps: number[]; polls: number; screenReads: string[]; typedReads: number }> => {
   const sleeps: number[] = [];
   let clock = 0;
   let polls = 0;
   let current: IStep | null = null;
   const screened = steps.some((step) => step?.screen !== undefined);
   const screenReads: string[] = [];
+  const typedRead = steps.some((step) => step?.typed !== undefined);
+  let typedReads = 0;
 
   const result = await awaitSendReadiness(
     {
@@ -65,6 +69,13 @@ const runReadiness = async (
           return screen;
         },
       } : {}),
+      ...(typedRead ? {
+        readTypedText: async (): Promise<boolean> => {
+          typedReads += 1;
+          if (current?.typed === 'throws') throw new Error('capture failed');
+          return current?.typed === true;
+        },
+      } : {}),
       now: () => clock,
       sleep: async (ms: number) => {
         sleeps.push(ms);
@@ -74,7 +85,7 @@ const runReadiness = async (
     { workspaceId: 'ws', tabId: 'tab-1', timeoutMs, gate },
   );
 
-  return { result, sleeps, polls, screenReads };
+  return { result, sleeps, polls, screenReads, typedReads };
 };
 
 const agent = (cliState: TCliState | null, alive = true): IStep => ({
@@ -380,6 +391,34 @@ describe('awaitSendReadiness reads the screen on the composer-ready gate (vel-RE
 
     expect(result).toMatchObject({ ok: true, screenEmpty: false });
     expect(screenReads).toEqual([]);
+  });
+
+  it('passes a needs-input tab whose box holds no draft at once, so an option list stays answerable', async () => {
+    const { result, screenReads, typedReads } = await runReadiness([{ ...agent('needs-input'), typed: false }], 5_000);
+
+    expect(result).toMatchObject({ ok: true, screenEmpty: false });
+    expect(screenReads).toEqual([]);
+    expect(typedReads).toBe(1);
+  });
+
+  it('holds a needs-input tab whose box holds a draft, and refuses at the deadline with nothing typed', async () => {
+    const { result, typedReads } = await runReadiness([{ ...agent('needs-input'), typed: true }], 1_000);
+
+    expect(result).toMatchObject({ ok: false, reason: 'readiness-timeout', cliState: 'needs-input', screen: 'composer-not-empty' });
+    expect(typedReads).toBeGreaterThan(1);
+  });
+
+  it('sends to a needs-input tab once its draft is gone', async () => {
+    const draft = { ...agent('needs-input'), typed: true };
+    const { result } = await runReadiness([draft, draft, { ...agent('needs-input'), typed: false }], 5_000);
+
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it('counts a typed-text read that fails as a draft', async () => {
+    const { result } = await runReadiness([{ ...agent('needs-input'), typed: 'throws' }], 1_000);
+
+    expect(result).toMatchObject({ ok: false, reason: 'readiness-timeout', screen: 'composer-not-empty' });
   });
 
   it('never reads the screen of a terminal tab or on the live-session gate', async () => {

@@ -172,6 +172,26 @@ export const showsSubmittableComposer = (panelType: TPanelType | undefined, capt
 };
 
 /**
+ * Whether an input box that an Enter would submit holds typed text: a person's draft, which a send would join and
+ * submit. Inside a frame of rules, the box rows decide, so a numbered draft is still a draft. With no frame, an option
+ * list is not typed text (a send answers it). A capture that cannot be read counts as text, so an unsure read never
+ * lets a send type over a draft.
+ */
+export const composerHoldsTypedText = (panelType: TPanelType | undefined, captured: string | null): boolean => {
+  if (!captured) return true;
+  const marker = composerMarker(panelType);
+  if (!marker) return false;
+  const lines = tail(paneAsSeen(panelType, captured), COMPOSER_SCAN_LINES).split('\n');
+  const bottom = lines.findLastIndex((line) => COMPOSER_RULE.test(line));
+  const top = bottom < 0 ? -1 : lines.slice(0, bottom).findLastIndex((line) => COMPOSER_RULE.test(line));
+  const markerLine = new RegExp(`^[ \\t]*${marker}`);
+  if (top < 0 || top + 1 >= bottom || !markerLine.test(lines[top + 1])) {
+    return showsSubmittableComposer(panelType, captured) && readComposer(panelType, captured) === 'text';
+  }
+  return lines.slice(top + 1, bottom).join('\n').replace(markerLine, '').trim() !== '';
+};
+
+/**
  * A Claude composer frame: the rows from the last rule but one down to the last rule, the first row the `❯` line.
  * `box` is what the input box holds; `outside` is every other row of the read, in order, rules kept.
  */

@@ -8,7 +8,7 @@ import {
   resolveTabCliState,
 } from '@/lib/tab-send';
 import { capturePaneContent, hasSessionOrUnreachable, isContentPendingInComposer, isPaneShowingPendingLine, pressEnter } from '@/lib/tmux';
-import { readComposerScreen } from '@/lib/composer-readiness';
+import { composerHoldsTypedText, readComposerScreen } from '@/lib/composer-readiness';
 import { confirmSubmission, type ISubmitConfirmRequest, type TScreenRead, type TSubmitResult } from '@/lib/send-confirmation';
 import { deliverPrompt } from '@/lib/agent-prompt-delivery';
 import { remoteTimeoutMs } from '@/lib/remote-timeouts';
@@ -220,6 +220,7 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
       },
       hasSession: hasSessionOrUnreachable,
       readScreen: async (target) => readComposerScreen(target.panelType, await capturePaneContent(target.sessionName, { escapes: true })),
+      readTypedText: async (target) => composerHoldsTypedText(target.panelType, await capturePaneContent(target.sessionName, { escapes: true })),
       remoteTimeoutMs,
     },
     // `composer-ready`, not `live-session`: this is the unattended dispatch

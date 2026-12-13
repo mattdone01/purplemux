@@ -616,11 +616,10 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
   const { defaultAllowGateDeps, gateSend, senderOfCaller } = await import('@/lib/tab-allowlist');
-  const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { capturePaneAtWidth }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
+  const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { capturePaneContent, hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
     import('@/lib/tmux'),
     import('@/lib/status-manager'),
-    import('@/lib/capture-at-width'),
     import('@/lib/agent-dispatch-policy'),
     import('@/lib/agent-prompt-delivery'),
     import('@/lib/ledger-store'),
@@ -648,7 +647,9 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     status: (tabId) => getStatusManager().getAllForClient()[tabId],
     waitingAtPrompt: (tabId) => getStatusManager().isWaitingAtPrompt(tabId),
     halted: (tabId) => getStatusManager().isHaltedByUsageLimit(tabId),
-    capture: (sessionName) => capturePaneAtWidth(sessionName, 120, 50, { escapes: true }),
+    // The pane as it stands, as `tab send` reads it: a resize makes a TUI with a long history redraw, and a capture
+    // taken mid-redraw shows no composer, so the tab would read as holding text on every look.
+    capture: (sessionName) => capturePaneContent(sessionName, { escapes: true }),
     withDispatchLock: (workspaceId, tab, work) => withAgentDispatchLock(workspaceId, tab, work),
     deliver: deliverPrompt,
     isPending: isContentPendingInComposer,
