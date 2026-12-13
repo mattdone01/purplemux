@@ -447,13 +447,15 @@ const runRemote = async (opts: {
   timeoutMs: number;
   host?: string;
   remoteTimeoutMs?: number | 'throws';
+  /** A `needs-input` tab: each typed-text read in turn (the last one repeats); null is a read that failed. */
+  typed?: (boolean | null)[];
 }) => {
   let clock = 0;
   let captures = 0;
   const at = <T,>(list: T[], index: number): T => list[Math.min(index, list.length - 1)];
   const result = await awaitSendReadiness(
     {
-      findTarget: async () => ({ sessionName: SESSION, cliState: 'idle', panelType: 'claude-code', ...(opts.host === undefined ? { host: 'host-a' } : opts.host ? { host: opts.host } : {}) }),
+      findTarget: async () => ({ sessionName: SESSION, cliState: opts.typed ? 'needs-input' : 'idle', panelType: 'claude-code', ...(opts.host === undefined ? { host: 'host-a' } : opts.host ? { host: opts.host } : {}) }),
       hasSession: async () => true,
       readScreen: async () => {
         const index = captures++;
@@ -461,6 +463,15 @@ const runRemote = async (opts: {
         const read = at(opts.reads, index);
         return read ?? { ok: false, reason: 'composer-unreadable' };
       },
+      ...(opts.typed ? {
+        readTypedText: async () => {
+          const index = captures++;
+          clock += at(opts.captureMs, index);
+          const typed = at(opts.typed!, index);
+          if (typed === null) throw new Error('ssh timeout');
+          return typed;
+        },
+      } : {}),
       ...(opts.remoteTimeoutMs === undefined ? {} : {
         remoteTimeoutMs: async () => {
           if (opts.remoteTimeoutMs === 'throws') throw new Error('fleet config unreadable');
@@ -529,6 +540,15 @@ describe('the composer-ready gate over a slow remote capture (review r1 F2)', ()
     const { elapsed } = await runRemote({ captureMs: [1_000], reads: [null], timeoutMs: 1_000, remoteTimeoutMs: 'throws' });
 
     expect(elapsed).toBeGreaterThanOrEqual(2 * REMOTE_CALL_DEFAULT_MS);
+  });
+
+  it('gives a needs-input typed-text read the same two budgets: a 30 s failed read is not the answer', async () => {
+    const { result, captures } = await runRemote({
+      captureMs: [30_000, 200], reads: [null], typed: [null, false], timeoutMs: 10_000, remoteTimeoutMs: 30_000,
+    });
+
+    expect(result).toMatchObject({ ok: true, screenEmpty: false });
+    expect(captures).toBe(2);
   });
 
   it('does not stretch the wait of a local tab', async () => {

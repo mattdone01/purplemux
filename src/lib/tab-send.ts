@@ -236,6 +236,12 @@ export const awaitSendReadiness = async (
   let screen: TComposerScreenRefusal | typeof AGENT_UNREAD | undefined;
   let deadlineMs = request.timeoutMs;
   let remoteDeadlineSet = false;
+  // A remote screen read waits at least two ssh budgets, set once, before the first read of either kind.
+  const stretchForRemote = async (target: ITabSendTarget): Promise<void> => {
+    if (!target.host || remoteDeadlineSet) return;
+    remoteDeadlineSet = true;
+    deadlineMs = await remoteScreenDeadlineMs(deps, target.host, request.timeoutMs);
+  };
 
   for (;;) {
     screen = undefined;
@@ -265,15 +271,13 @@ export const awaitSendReadiness = async (
     if (target.shellOverUnreadAgent) {
       screen = AGENT_UNREAD;
     } else if (target.cliState === 'needs-input' && target.waitingAtPrompt !== true && deps.readTypedText) {
+      await stretchForRemote(target);
       // A read that fails is a draft: a send never types over what it could not see.
       if (!(await deps.readTypedText(target).catch(() => true))) return { ok: true, target, screenEmpty: false };
       screen = 'composer-not-empty';
     } else if (isComposerReadyCliState(target.cliState) || target.waitingAtPrompt === true) {
       if (!deps.readScreen || !screensComposer(target)) return { ok: true, target, screenEmpty: false };
-      if (target.host && !remoteDeadlineSet) {
-        remoteDeadlineSet = true;
-        deadlineMs = await remoteScreenDeadlineMs(deps, target.host, request.timeoutMs);
-      }
+      await stretchForRemote(target);
       // A failed or slow capture is one reading, never the answer: the gate reads again until the deadline.
       const read = await deps.readScreen(target).catch((): TComposerScreen => ({ ok: false, reason: 'composer-unreadable' }));
       if (read.ok) return { ok: true, target, screenEmpty: true };
