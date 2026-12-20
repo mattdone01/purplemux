@@ -11,6 +11,7 @@ import type {
   IMissionHistoryResponse,
   IMissionHistoryRow,
   IMissionThreadSummary,
+  IMissionUnreadReplyThread,
   TMissionCommentAuthor,
   TMissionCommentDeliveryState,
   TMissionClosedAs,
@@ -40,6 +41,19 @@ export const RETRY_WINDOW_ENDED = 'retry-window-ended';
 export const RESENT_BY_OWNER = 'resent-by-owner';
 
 const EMPTY_SUMMARY: IMissionThreadSummary = { comments: 0, attachments: 0, unreadReplies: 0, lastCommentAt: null };
+
+/**
+ * Effective read watermark for an item's thread: the newest of:
+ * - the owner's explicit thread read (or owner comment),
+ * - the latest human answer on that item (pre-answer agent comments are behind the owner once they answer),
+ * - for a cancelled item, its cancellation time (`i.updated_at`), so comments written before withdrawal don't linger
+ *   while any agent comment posted AFTER cancellation still surfaces as unread.
+ */
+const EFFECTIVE_READ_SQL = `MAX(
+  COALESCE(r.read_at, 0),
+  COALESCE((SELECT MAX(a.created_at) FROM answers a WHERE a.item_id = c.item_id AND a.actor NOT LIKE 'system:%'), 0),
+  CASE WHEN i.state = 'cancelled' THEN i.updated_at ELSE 0 END
+)`;
 
 interface ICommentRow {
   id: string;
@@ -395,8 +409,10 @@ export class MissionThreadStore {
     if (!itemIds.length) return result;
     const ids = JSON.stringify(itemIds);
     const commentRows = this.database.prepare(`SELECT c.item_id AS itemId, COUNT(*) AS comments, MAX(c.created_at) AS lastCommentAt,
-        SUM(CASE WHEN c.author = 'agent' AND c.created_at > COALESCE(r.read_at, 0) THEN 1 ELSE 0 END) AS unreadReplies
-      FROM mission_item_comments c LEFT JOIN mission_item_reads r ON r.item_id = c.item_id
+        SUM(CASE WHEN c.author = 'agent' AND c.created_at > ${EFFECTIVE_READ_SQL} THEN 1 ELSE 0 END) AS unreadReplies
+      FROM mission_item_comments c
+      JOIN attention_items i ON i.id = c.item_id
+      LEFT JOIN mission_item_reads r ON r.item_id = c.item_id
       WHERE c.item_id IN (SELECT value FROM json_each(?)) GROUP BY c.item_id`).all(ids) as Array<{
       itemId: string; comments: number; lastCommentAt: number; unreadReplies: number;
     }>;
@@ -412,9 +428,69 @@ export class MissionThreadStore {
   };
 
   /** Items, in the whole store, with an agent reply the owner did not read. */
-  unreadReplyItemCount = (): number => Number(this.database.prepare(`SELECT COUNT(DISTINCT c.item_id) FROM mission_item_comments c
+  unreadReplyItemCount = (): number => Number(this.database.prepare(`SELECT COUNT(DISTINCT c.item_id)
+    FROM mission_item_comments c
+    JOIN attention_items i ON i.id = c.item_id
     LEFT JOIN mission_item_reads r ON r.item_id = c.item_id
-    WHERE c.author = 'agent' AND c.created_at > COALESCE(r.read_at, 0)`).pluck().get());
+    WHERE c.author = 'agent' AND c.created_at > ${EFFECTIVE_READ_SQL}`).pluck().get());
+
+  /**
+   * Every item in the store (open or closed, even past `closedLimit`) with an unread agent reply, newest reply first,
+   * carrying the latest unread agent comment so the owner can read and reply directly in Needs you.
+   */
+  unreadReplyThreads = (): IMissionUnreadReplyThread[] => {
+    const rows = this.database.prepare(`SELECT
+        i.id AS itemId,
+        i.workspace_id AS workspaceId,
+        i.state AS state,
+        i.answer_id AS answerId,
+        i.question_json AS questionJson,
+        a.request_json AS answerJson,
+        m.closed_as AS closedMark,
+        (SELECT COUNT(*) FROM mission_item_comments allc WHERE allc.item_id = i.id) AS totalComments,
+        COUNT(c.id) AS unreadCount,
+        MAX(c.created_at) AS lastReplyAt
+      FROM attention_items i
+      JOIN mission_item_comments c ON c.item_id = i.id
+      LEFT JOIN mission_item_reads r ON r.item_id = i.id
+      LEFT JOIN answers a ON a.id = i.answer_id
+      LEFT JOIN mission_answer_marks m ON m.answer_id = i.answer_id AND m.kind = 'closed'
+      WHERE c.author = 'agent' AND c.created_at > ${EFFECTIVE_READ_SQL}
+      GROUP BY i.id
+      ORDER BY lastReplyAt DESC, i.id DESC`).all() as Array<{
+      itemId: string;
+      workspaceId: string;
+      state: TMissionItemState;
+      answerId: string | null;
+      questionJson: string;
+      answerJson: string | null;
+      closedMark: TMissionClosedAs | null;
+      totalComments: number;
+      unreadCount: number;
+      lastReplyAt: number;
+    }>;
+    if (!rows.length) return [];
+    const latestAgentComment = this.database.prepare(`SELECT id, actor, text, created_at FROM mission_item_comments
+      WHERE item_id = ? AND author = 'agent' ORDER BY created_at DESC, rowid DESC LIMIT 1`);
+    return rows.flatMap((row) => {
+      const latest = latestAgentComment.get(row.itemId) as { id: string; actor: string; text: string; created_at: number } | undefined;
+      if (!latest) return [];
+      return [{
+        itemId: row.itemId,
+        workspaceId: row.workspaceId,
+        title: questionTitle(row.questionJson),
+        state: row.state,
+        closedAs: itemClosedAs(row.state, row.answerId, row.closedMark),
+        unreadCount: row.unreadCount,
+        totalComments: row.totalComments,
+        lastReplyId: latest.id,
+        lastReplyActor: latest.actor,
+        lastReplyText: latest.text,
+        lastReplyAt: latest.created_at,
+        answerSummary: row.answerJson === null ? null : answerSummary(row.questionJson, row.answerJson),
+      }];
+    });
+  };
 
   closedItemCount = (): number => Number(this.database.prepare(`SELECT COUNT(*) FROM attention_items
     WHERE state IN ('answered','resolved','cancelled')`).pluck().get());

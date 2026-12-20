@@ -1921,6 +1921,7 @@ export class MissionControlStore {
         ...(slim ? {
           historyTotal: this.thread.closedItemCount(),
           unreadReplyItems: this.thread.unreadReplyItemCount(),
+          unreadReplyThreads: this.thread.unreadReplyThreads(),
           answeredTotal: answeredItems.length,
           acknowledgedUnresolvedTotal: acknowledgedUnresolved,
         } : {}),
@@ -2932,7 +2933,12 @@ export class MissionControlStore {
       if (itemRow && (itemRow.workspace_id !== event.workspaceId || itemRow.run_id !== event.runId)) {
         missionConflict('attention item ID is already in use');
       }
-      if (itemRow) missionConflict('attention item already exists', this.item(itemRow));
+      if (itemRow) {
+        const hint = itemRow.state === 'answered' || itemRow.state === 'resolved'
+          ? `; to ask again on a ${itemRow.state} item, open a new itemId with followsUp "${itemId}" (purplemux mc ask --follows-up ${itemId})`
+          : '';
+        missionConflict(`attention item already exists${hint}`, this.item(itemRow));
+      }
       // One open item per NEEDS-DECISION line (#521, R-03): a second id with the same `nd-<lineKey>` is refused, so
       // an open from a note sent before a restart, or a server open that raced it, never makes a second item.
       const linePrefix = needsDecisionLinePrefix(itemId);
@@ -3605,6 +3611,7 @@ export class MissionControlStore {
     const answerId = this.recordAnswer(item, request, requestHash, actor, now, {});
     this.recordAnswerAuth(answerId, 'human', auth, now);
     this.thread.linkAttachments({ answerId }, item.id, item.workspaceId, 'owner', request.attachmentIds ?? []);
+    this.thread.markRead(item.id, now);
     return this.answerResponse(this.database.prepare('SELECT * FROM answers WHERE id=?').get(answerId) as IAnswerRow, false);
   });
 

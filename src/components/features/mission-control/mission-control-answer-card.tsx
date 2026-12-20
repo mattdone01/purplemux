@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { AlertTriangle, Bot, Check, ChevronDown, ChevronUp, CircleHelp, Clock3, ExternalLink, RefreshCw, Send, Star } from 'lucide-react';
+import { AlertTriangle, Bot, Check, ChevronDown, ChevronUp, CircleHelp, Clock3, ExternalLink, MessageSquare, RefreshCw, Send, Star } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -45,6 +45,10 @@ interface IMissionAnswerCardProps {
   onChange: (patch: IMissionDraftPatch) => void;
   onAdoptCurrent: () => void;
   onSubmit: () => void;
+  /** Optional: send the typed text as a thread comment while keeping the question open. */
+  onComment?: () => void;
+  commenting?: boolean;
+  commentNotice?: string | null;
 }
 
 const confidenceLabel = (item: IMissionAttentionItem): string => {
@@ -411,6 +415,9 @@ const MissionControlAnswerCard = ({
   onChange,
   onAdoptCurrent,
   onSubmit,
+  onComment,
+  commenting = false,
+  commentNotice = null,
 }: IMissionAnswerCardProps) => {
   const { item } = draft;
   const view = questionView(item);
@@ -542,20 +549,41 @@ const MissionControlAnswerCard = ({
           </div>
         )}
 
+        {commentNotice && (
+          <p role="status" className="text-xs text-ui-blue" data-comment-notice>
+            {commentNotice}
+          </p>
+        )}
+
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <span id={reasonId} className="text-xs text-muted-foreground" data-submit-reason>
             {submit.reason ?? (draft.status === 'error' ? 'Saved locally in this page' : 'Saved only after the server confirms')}
           </span>
-          <Button
-            type="button"
-            disabled={submit.disabled}
-            aria-describedby={reasonId}
-            onClick={onSubmit}
-            className="w-full sm:w-auto"
-          >
-            {submitting ? <Clock3 className="h-4 w-4 animate-pulse" /> : <Send className="h-4 w-4" />}
-            {submit.label}
-          </Button>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            {onComment && draft.text.trim().length > 0 && draft.optionIds.length === 0 && !draft.actionCompleted && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={submitting || commenting}
+                onClick={onComment}
+                className="w-full sm:w-auto"
+                data-comment-keep-open={item.id}
+              >
+                {commenting ? <Clock3 className="h-4 w-4 animate-pulse" /> : <MessageSquare className="h-4 w-4" />}
+                {commenting ? 'Sending…' : 'Ask in thread (keep open)'}
+              </Button>
+            )}
+            <Button
+              type="button"
+              disabled={submit.disabled || commenting}
+              aria-describedby={reasonId}
+              onClick={onSubmit}
+              className="w-full sm:w-auto"
+            >
+              {submitting ? <Clock3 className="h-4 w-4 animate-pulse" /> : <Send className="h-4 w-4" />}
+              {submit.label}
+            </Button>
+          </div>
         </div>
       </CardContent>
     </Card>

@@ -187,6 +187,85 @@ describe('slim snapshot (ADR-0051 §1)', () => {
     const slim = store.snapshot([], undefined, { closedLimit: 1 });
     expect(slim.items.map((item) => item.id)).toEqual(['old-2']);
     expect(slim.unreadReplyItems).toBe(1);
+    expect(slim.unreadReplyThreads).toEqual([
+      expect.objectContaining({
+        itemId: 'old-0',
+        workspaceId: 'ws-a',
+        state: 'cancelled',
+        unreadCount: 1,
+        totalComments: 1,
+        lastReplyText: 'They replied',
+        answerSummary: null,
+      }),
+    ]);
+    store.close();
+  });
+
+  it('marks pre-answer agent comments read on human submitAnswer, surfaces post-answer agent replies in unreadReplyThreads, and re-surfaces on subsequent agent replies', () => {
+    const store = newStore();
+    open(store, 'item-loop', 'Count run settings');
+    // Pre-answer agent comment while item is still open
+    store.addComment('item-loop', { submissionId: 'agent-pre', text: 'Extra context before answer', attachmentIds: [] }, 'agent', 'ws-a/tab-agent');
+    expect(store.snapshot([], undefined, { closedLimit: 20 }).unreadReplyItems).toBe(1);
+
+    // Owner submits text as an answer -> pre-answer comment is now behind the owner
+    answer(store, 'item-loop', 'What is a count run?');
+    const afterAnswer = store.snapshot([], undefined, { closedLimit: 20 });
+    expect(afterAnswer.unreadReplyItems).toBe(0);
+    expect(afterAnswer.unreadReplyThreads).toEqual([]);
+
+    // Agent replies in the thread after the answer -> item immediately reappears in unreadReplyThreads
+    const firstReply = store.addComment('item-loop', { submissionId: 'agent-post-1', text: 'A count run is a read-only GitHub check.', attachmentIds: [] }, 'agent', 'ws-a/tab-agent');
+    const afterAgentReply = store.snapshot([], undefined, { closedLimit: 20 });
+    expect(afterAgentReply.unreadReplyItems).toBe(1);
+    expect(afterAgentReply.unreadReplyThreads).toEqual([
+      expect.objectContaining({
+        itemId: 'item-loop',
+        title: 'Count run settings',
+        state: 'answered',
+        unreadCount: 1,
+        totalComments: 2,
+        lastReplyId: firstReply.comment.id,
+        lastReplyText: 'A count run is a read-only GitHub check.',
+        answerSummary: 'Gradual — What is a count run?',
+      }),
+    ]);
+
+    // Marking read up to that reply clears it; a subsequent agent reply brings it back
+    store.thread.markRead('item-loop', firstReply.comment.createdAt);
+    expect(store.snapshot([], undefined, { closedLimit: 20 }).unreadReplyThreads).toEqual([]);
+
+    store.addComment('item-loop', { submissionId: 'agent-post-2', text: 'Should we still build it?', attachmentIds: [] }, 'agent', 'ws-a/tab-agent');
+    const afterSecondReply = store.snapshot([], undefined, { closedLimit: 20 });
+    expect(afterSecondReply.unreadReplyItems).toBe(1);
+    expect(afterSecondReply.unreadReplyThreads?.[0]).toMatchObject({
+      itemId: 'item-loop',
+      unreadCount: 1,
+      totalComments: 3,
+      lastReplyText: 'Should we still build it?',
+    });
+
+    // Comments posted BEFORE an item is cancelled don't linger as unread; comments AFTER cancel still surface.
+    open(store, 'item-cancelled');
+    store.addComment('item-cancelled', { submissionId: 'agent-pre-cancel', text: 'Draft before withdrawal', attachmentIds: [] }, 'agent', 'ws-a/tab-agent');
+    cancel(store, 'item-cancelled');
+    expect(store.snapshot([], undefined, { closedLimit: 20 }).unreadReplyThreads?.map((e) => e.itemId)).toEqual(['item-loop']);
+    store.addComment('item-cancelled', { submissionId: 'agent-post-cancel', text: 'Update after cancel', attachmentIds: [] }, 'agent', 'ws-a/tab-agent');
+    expect(store.snapshot([], undefined, { closedLimit: 20 }).unreadReplyThreads?.map((e) => e.itemId)).toEqual(['item-cancelled', 'item-loop']);
+    store.close();
+  });
+
+  it('guides agents to --follows-up when attention.opened collides with an already-answered item id', () => {
+    const store = newStore();
+    open(store, 'item-dup');
+    answer(store, 'item-dup', 'Need more info');
+    const repost: TMissionProducerEvent = {
+      eventId: 'event-reopen-dup', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 0,
+      producerAt: 1_700_000_005_000, bindingGeneration: 1, type: 'attention.opened',
+      payload: { itemId: 'item-dup', ...question('Reposted'), humanReview },
+    };
+    expect(() => store.applyEvents([repost], new Map([[repost.eventId, reviewAuthority]])))
+      .toThrowError(/attention item already exists; to ask again on a answered item, open a new itemId with followsUp "item-dup"/);
     store.close();
   });
 });

@@ -1,7 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import Link from 'next/link';
-import { AlertCircle, History, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react';
+import { AlertCircle, Check, History, MessageSquare, RefreshCw, Send, TriangleAlert } from 'lucide-react';
 import { aedtClock, aedtTime } from '@/components/features/mission-control/board-model';
 import {
   closedAnswerLabel,
@@ -18,17 +18,21 @@ import MissionControlAnswerCard, {
   FollowedByNote,
   MissionControlAutoAnswerCard,
 } from '@/components/features/mission-control/mission-control-answer-card';
+import QuestionMarkdown from '@/components/features/mission-control/question-markdown';
+import { Textarea } from '@/components/ui/textarea';
+import { readMarkRequest } from '@/components/features/mission-control/mission-thread';
 import { AnswersByClassStrip } from '@/components/features/mission-control/attention-class-view';
 import { ReceiptChip, YourAnswersSection, useReceiptNow } from '@/components/features/mission-control/receipt-faces';
 import { isRuleAnswer, yourAnswerLabel } from '@/components/features/mission-control/receipt-faces-model';
 import { ATTENTION_CLASS_KEYS, ATTENTION_CLASS_LABELS, attentionClassKey } from '@/lib/attention-class';
 import type { TAttentionClassKey } from '@/lib/attention-class';
-import { createMissionDraft, isMissionHumanInboxItem } from '@/components/features/mission-control/mission-control-utils';
+import { createMissionDraft, createMissionSubmissionId, isMissionHumanInboxItem } from '@/components/features/mission-control/mission-control-utils';
 import type { IMissionDraft, IMissionDraftPatch } from '@/components/features/mission-control/mission-control-utils';
 import type {
   IMissionAttentionItem,
   IMissionAutoAnsweredItem,
   IMissionSnapshot,
+  IMissionUnreadReplyThread,
   IMissionWorkspaceView,
 } from '@/types/mission-control';
 import { AUTO_ANSWERED_LIMIT } from '@/types/mission-control';
@@ -208,7 +212,157 @@ interface INeedsYouHandlers {
   onDraftChange: (item: IMissionAttentionItem, patch: IMissionDraftPatch) => void;
   onAdoptCurrent: (itemId: string) => void;
   onSubmit: (item: IMissionAttentionItem) => void;
+  onComment?: (item: IMissionAttentionItem) => void;
+  commentingItemId?: string | null;
+  commentNotices?: Record<string, string>;
 }
+
+/**
+ * Interactive card surfaced inside Needs you when an agent replies on an answered/resolved/cancelled item's thread.
+ * Shows the agent's latest reply inline, an inline reply box (delivering straight back to the agent and marking read),
+ * and a one-click "Mark read" button to dismiss FYI replies.
+ */
+export const UnreadReplyCard = ({
+  entry,
+  workspaceName,
+  onMutated,
+}: {
+  entry: IMissionUnreadReplyThread;
+  workspaceName: string;
+  onMutated: () => void;
+}) => {
+  const [replyText, setReplyText] = useState('');
+  const [submissionId, setSubmissionId] = useState(() => createMissionSubmissionId());
+  const [busy, setBusy] = useState<'reply' | 'read' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleTextChange = (next: string) => {
+    if (error) setSubmissionId(createMissionSubmissionId());
+    setReplyText(next);
+    setError(null);
+  };
+
+  const handleSendReply = async () => {
+    const trimmed = replyText.trim();
+    if (!trimmed || busy) return;
+    setBusy('reply');
+    setError(null);
+    try {
+      const response = await fetch(`/api/mission-control/items/${encodeURIComponent(entry.itemId)}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ submissionId, text: trimmed, attachmentIds: [] }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(body.error || `HTTP ${response.status}`);
+      }
+      setReplyText('');
+      setSubmissionId(createMissionSubmissionId());
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reply could not be sent');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleMarkRead = async () => {
+    if (busy) return;
+    setBusy('read');
+    setError(null);
+    try {
+      const request = readMarkRequest(entry.itemId, entry.lastReplyAt);
+      const response = await fetch(request.url, request.init);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(body.error || `HTTP ${response.status}`);
+      }
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not mark reply read');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div
+      className="min-w-0 space-y-3 rounded-lg border border-ui-blue/40 bg-ui-blue/5 p-4"
+      data-unread-reply-card={entry.itemId}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded bg-ui-blue/15 px-1.5 py-0.5 font-medium text-ui-blue" data-unread={entry.unreadCount}>
+            {entry.unreadCount === 1 ? 'New agent reply' : `${entry.unreadCount} new agent replies`}
+          </span>
+          <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(entry.state, entry.closedAs)}</span>
+          <span className="font-medium text-foreground">{workspaceName}</span>
+          <span>{aedtTime(entry.lastReplyAt)}</span>
+        </div>
+        <Link href={itemPageUrl(entry.itemId)} shallow className="inline-flex items-center gap-1 text-ui-blue hover:underline" data-thread-link={entry.itemId}>
+          <MessageSquare className="h-3.5 w-3.5" />
+          Open full thread ({entry.totalComments})
+        </Link>
+      </div>
+
+      <div>
+        <Link href={itemPageUrl(entry.itemId)} shallow className="break-words text-sm font-semibold hover:underline">
+          {entry.title || entry.itemId}
+        </Link>
+        {entry.answerSummary && (
+          <p className="mt-1 break-words text-xs text-muted-foreground">
+            <span className="font-medium">You previously answered:</span> {entry.answerSummary}
+          </p>
+        )}
+      </div>
+
+      <div className="rounded-md border border-foreground/10 bg-background/80 p-3 text-sm" data-unread-reply-body>
+        {entry.lastReplyText ? (
+          <QuestionMarkdown text={entry.lastReplyText} />
+        ) : (
+          <p className="text-muted-foreground">The agent replied with an attachment. Open the full thread to view it.</p>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <Textarea
+          value={replyText}
+          maxLength={8000}
+          disabled={busy !== null}
+          onChange={(event) => handleTextChange(event.target.value)}
+          placeholder="Reply to the agent on this thread…"
+          className="min-h-16 resize-y bg-background text-sm"
+          data-unread-reply-input={entry.itemId}
+        />
+        {error && <p role="alert" className="text-xs text-ui-red">{error}</p>}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy !== null}
+            onClick={() => void handleMarkRead()}
+            data-unread-reply-mark-read={entry.itemId}
+          >
+            <Check className="h-3.5 w-3.5" />
+            {busy === 'read' ? 'Marking…' : 'Mark read'}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy !== null || !replyText.trim()}
+            onClick={() => void handleSendReply()}
+            data-unread-reply-send={entry.itemId}
+          >
+            <Send className="h-3.5 w-3.5" />
+            {busy === 'reply' ? 'Sending…' : 'Send reply'}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 const HEADING_ID = 'needs-you-heading';
 const TITLE = 'Needs you';
@@ -253,6 +407,9 @@ const NeedsYouList = ({
   onDraftChange,
   onAdoptCurrent,
   onSubmit,
+  onComment,
+  commentingItemId = null,
+  commentNotices = {},
 }: INeedsYouHandlers & {
   snapshot: IMissionSnapshot;
   focusItemId: string | null;
@@ -260,15 +417,36 @@ const NeedsYouList = ({
   lastSyncedAt: number | null;
   onRetry: () => void;
 }) => {
+  const [markingAllRead, setMarkingAllRead] = useState(false);
   const items = snapshot.items.filter(isMissionHumanInboxItem);
+  const openItemIds = new Set(items.map((item) => item.id));
+  const unreadThreads = snapshot.unreadReplyThreads ?? [];
+  const unreadByItemId = new Map(unreadThreads.map((entry) => [entry.itemId, entry]));
+  const closedUnreadReplies = unreadThreads.filter((entry) => !openItemIds.has(entry.itemId));
+  const totalNeedsYou = items.length + closedUnreadReplies.length;
+  const workspaceNameOf = (workspaceId: string) =>
+    snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;
   const syncedAt = lastSyncedAt ?? snapshot.generatedAt;
+  const handleMarkAllRepliesRead = async () => {
+    if (markingAllRead || closedUnreadReplies.length === 0) return;
+    setMarkingAllRead(true);
+    try {
+      await Promise.all(closedUnreadReplies.map((entry) => {
+        const request = readMarkRequest(entry.itemId, entry.lastReplyAt);
+        return fetch(request.url, request.init).catch(() => undefined);
+      }));
+      onRetry();
+    } finally {
+      setMarkingAllRead(false);
+    }
+  };
   return (
     <>
       {focusItemId && <FocusNotice snapshot={snapshot} focusItemId={focusItemId} open={items.some((item) => item.id === focusItemId)} />}
       <div id={HEADING_ID}>
         <SectionHeading
           title={TITLE}
-          count={items.length}
+          count={totalNeedsYou}
           description={DESCRIPTION}
           action={(
             <>
@@ -292,41 +470,98 @@ const NeedsYouList = ({
         />
       </div>
       <AnswersByClassStrip rows={snapshot.answersByClass} generatedAt={snapshot.generatedAt} />
-      {items.length === 0 ? (
+      {totalNeedsYou === 0 ? (
         <EmptyPanel>No confirmed questions need an answer.</EmptyPanel>
-      ) : needsYouClassGroups(items, snapshot.workspaces).map(({ attentionClass, workspaces }) => (
-        <div key={attentionClass} className="min-w-0 space-y-3" data-attention-class-group={attentionClass}>
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {ATTENTION_CLASS_LABELS[attentionClass]}
-          </h3>
-          {workspaces.map(({ workspaceId, workspace, items: groupItems }) => (
-            <div key={workspaceId} className="min-w-0 space-y-3">
-              <p className="break-words text-xs font-medium text-muted-foreground">{workspace?.name ?? workspaceId}</p>
-              <div className="grid min-w-0 gap-3 xl:grid-cols-2">
-                {groupItems.map((item) => {
-                  // Every open owner item shows, whatever its kind (vel-MC-ACT): one the page holds no draft for yet
-                  // (the first render of a new snapshot, or a draft the page dropped) renders from a fresh one,
-                  // never as a count with no card.
-                  const draft = drafts[item.id] ?? createMissionDraft(item);
-                  return (
-                    <div key={item.id} id={missionItemAnchor(item.id)} data-mission-item={item.id}
-                      className={item.id === focusItemId ? 'min-w-0 scroll-mt-4 rounded-lg ring-2 ring-ui-blue/60' : 'min-w-0'}>
-                      <MissionControlAnswerCard
-                        draft={draft}
-                        workspaceName={workspace?.name ?? item.workspaceId}
-                        onChange={(patch) => onDraftChange(item, patch)}
-                        onAdoptCurrent={() => onAdoptCurrent(item.id)}
-                        onSubmit={() => onSubmit(item)}
-                      />
-                      <div className="mt-1.5"><ThreadLink item={item} /></div>
-                    </div>
-                  );
-                })}
-              </div>
+      ) : (
+        <>
+          {needsYouClassGroups(items, snapshot.workspaces).map(({ attentionClass, workspaces }) => (
+            <div key={attentionClass} className="min-w-0 space-y-3" data-attention-class-group={attentionClass}>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                {ATTENTION_CLASS_LABELS[attentionClass]}
+              </h3>
+              {workspaces.map(({ workspaceId, workspace, items: groupItems }) => (
+                <div key={workspaceId} className="min-w-0 space-y-3">
+                  <p className="break-words text-xs font-medium text-muted-foreground">{workspace?.name ?? workspaceId}</p>
+                  <div className="grid min-w-0 gap-3 xl:grid-cols-2">
+                    {groupItems.map((item) => {
+                      // Every open owner item shows, whatever its kind (vel-MC-ACT): one the page holds no draft for yet
+                      // (the first render of a new snapshot, or a draft the page dropped) renders from a fresh one,
+                      // never as a count with no card.
+                      const draft = drafts[item.id] ?? createMissionDraft(item);
+                      const openReply = unreadByItemId.get(item.id);
+                      return (
+                        <div key={item.id} id={missionItemAnchor(item.id)} data-mission-item={item.id}
+                          className={item.id === focusItemId ? 'min-w-0 scroll-mt-4 rounded-lg ring-2 ring-ui-blue/60' : 'min-w-0'}>
+                          {openReply && (
+                            <div className="mb-2 space-y-1.5 rounded-lg border border-ui-blue/40 bg-ui-blue/5 p-3 text-sm" data-open-unread-reply={item.id}>
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <span className="font-medium text-ui-blue">
+                                  New agent note in thread ({aedtTime(openReply.lastReplyAt)})
+                                </span>
+                                <Link href={itemPageUrl(item.id)} shallow className="text-ui-blue hover:underline">
+                                  Open thread ({openReply.totalComments})
+                                </Link>
+                              </div>
+                              {openReply.lastReplyText ? (
+                                <QuestionMarkdown text={openReply.lastReplyText} />
+                              ) : (
+                                <p className="text-xs text-muted-foreground">The agent added an attachment in the thread.</p>
+                              )}
+                            </div>
+                          )}
+                          <MissionControlAnswerCard
+                            draft={draft}
+                            workspaceName={workspace?.name ?? item.workspaceId}
+                            onChange={(patch) => onDraftChange(item, patch)}
+                            onAdoptCurrent={() => onAdoptCurrent(item.id)}
+                            onSubmit={() => onSubmit(item)}
+                            onComment={onComment ? () => onComment(item) : undefined}
+                            commenting={commentingItemId === item.id}
+                            commentNotice={commentNotices[item.id] ?? null}
+                          />
+                          <div className="mt-1.5"><ThreadLink item={item} /></div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           ))}
-        </div>
-      ))}
+          {closedUnreadReplies.length > 0 && (
+            <div className="min-w-0 space-y-3" data-unread-replies-section>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-ui-blue">
+                  Agent replies on previous questions ({closedUnreadReplies.length})
+                </h3>
+                {closedUnreadReplies.length > 1 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={markingAllRead}
+                    onClick={() => void handleMarkAllRepliesRead()}
+                    data-unread-replies-mark-all
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {markingAllRead ? 'Marking all…' : 'Mark all read'}
+                  </Button>
+                )}
+              </div>
+              <div className="grid min-w-0 gap-3 xl:grid-cols-2">
+                {closedUnreadReplies.map((entry) => (
+                  <UnreadReplyCard
+                    key={entry.itemId}
+                    entry={entry}
+                    workspaceName={workspaceNameOf(entry.workspaceId)}
+                    onMutated={onRetry}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
       <YourAnswersSection snapshot={snapshot} />
       <AutoAnsweredSection entries={snapshot.autoAnswered} workspaces={snapshot.workspaces} />
       <RecentSection snapshot={snapshot} />

@@ -6,7 +6,7 @@ import { AlertCircle, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { answerCardUrl } from '@/components/features/mission-control/board-model';
-import { cutCountText, historyPageUrl, itemPageUrl } from '@/components/features/mission-control/answers-model';
+import { cutCountText, historyPageUrl, itemPageUrl, unreadRepliesOf } from '@/components/features/mission-control/answers-model';
 import { AnsweredByRuleBadge } from '@/components/features/mission-control/mission-control-answer-card';
 import {
   STAMP_ABSENT,
@@ -129,12 +129,14 @@ export const ReceiptClock = ({
 const YourAnswerRow = ({ entry, workspaceName, now }: { entry: IYourAnswer; workspaceName: string; now: number }) => {
   const label = yourAnswerLabel(entry, { workspaceName, resolution: entry.item.resolution }, now);
   const red = isRedReceiptState(label.state);
+  const unread = unreadRepliesOf(entry.item);
   return (
     <li data-your-answer={entry.item.id}>
       <Link href={itemPageUrl(entry.item.id)} shallow
         className={cn('block min-w-0 rounded-lg border p-3 hover:bg-muted/40', red && 'border-ui-red/50')}>
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span>{workspaceName}</span>
+          {unread > 0 && <span className="rounded bg-ui-blue/15 px-1.5 py-0.5 text-ui-blue" data-unread={unread}>{unread} new</span>}
         </div>
         <p className="mt-1 break-words text-sm font-medium">{entry.item.title}</p>
         <div className="mt-1.5 flex flex-wrap items-center gap-2">

@@ -259,9 +259,28 @@ export interface IMissionAttentionItem extends Omit<IMissionQuestion, 'evidence'
 export interface IMissionThreadSummary {
   comments: number;
   attachments: number;
-  /** Agent comments created after the owner's last read of the item. */
+  /** Agent comments created after the owner's last read or human answer on the item. */
   unreadReplies: number;
   lastCommentAt: number | null;
+}
+
+/**
+ * Summary of an item with at least one unread agent reply in its thread, served on the slim owner snapshot so
+ * agent follow-up replies on closed (or open) items reappear directly in Needs you regardless of `closedLimit`.
+ */
+export interface IMissionUnreadReplyThread {
+  itemId: string;
+  workspaceId: string;
+  title: string;
+  state: TMissionItemState;
+  closedAs?: TMissionClosedAs | null;
+  unreadCount: number;
+  totalComments: number;
+  lastReplyId: string;
+  lastReplyActor: string;
+  lastReplyText: string;
+  lastReplyAt: number;
+  answerSummary: string | null;
 }
 
 /** A durable file on an answer or a comment (ADR-0051 §5). */
@@ -726,6 +745,11 @@ export interface IMissionSnapshot {
   historyTotal?: number;
   /** ADR-0051 §1, the human route only: items, returned or not, with an agent reply the owner did not read. */
   unreadReplyItems?: number;
+  /**
+   * The human route only: every item (open or closed, returned in `items` or past `closedLimit`) with an unread agent
+   * reply, newest reply first, so agent replies on answered/resolved questions reappear in Needs you.
+   */
+  unreadReplyThreads?: IMissionUnreadReplyThread[];
   /**
    * ADR-0051 §1, the human route only: every item in state `answered`, returned or not. The slim snapshot returns the
    * answered items in motion and only some of the rest, so a client shows "N of answeredTotal", never N as the whole.

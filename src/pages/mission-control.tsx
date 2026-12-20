@@ -84,6 +84,8 @@ const MissionControlPage = () => {
     pollIntervalMs: activeAnswersPoll ? MISSION_POLL_INTERVAL_MS : MISSION_BACKGROUND_POLL_INTERVAL_MS,
   });
   const [drafts, setDrafts] = useState<Record<string, IMissionDraft>>({});
+  const [commentingItemId, setCommentingItemId] = useState<string | null>(null);
+  const [commentNotices, setCommentNotices] = useState<Record<string, string>>({});
   const [bootstrapPending, setBootstrapPending] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [bootstrapId, setBootstrapId] = useState<string | null>(null);
@@ -188,6 +190,49 @@ const MissionControlPage = () => {
     }
   }, [applyAnswer, applyItem, drafts, snapshot?.items]);
 
+  const handleCommentOnOpen = useCallback(async (item: IMissionAttentionItem) => {
+    const existing = drafts[item.id];
+    const trimmed = existing?.text.trim() ?? '';
+    if (!existing || !trimmed || commentingItemId) return;
+    setCommentingItemId(item.id);
+    setCommentNotices((current) => {
+      if (!(item.id in current)) return current;
+      const next = { ...current };
+      delete next[item.id];
+      return next;
+    });
+    try {
+      const response = await fetch(`/api/mission-control/items/${encodeURIComponent(item.id)}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ submissionId: createMissionSubmissionId(), text: trimmed, attachmentIds: [] }),
+      });
+      if (!response.ok) {
+        const responseBody = await parseError(response);
+        throw new Error(responseBody.error);
+      }
+      setDrafts((current) => {
+        const draft = current[item.id];
+        if (!draft) return current;
+        return { ...current, [item.id]: editMissionDraft(draft, { text: '' }) };
+      });
+      setCommentNotices((current) => ({ ...current, [item.id]: 'Sent to the agent in the thread — this question stays open.' }));
+      void refresh({ queueIfInFlight: true, ignoreEtag: true });
+    } catch (commentError) {
+      setDrafts((current) => ({
+        ...current,
+        [item.id]: {
+          ...(current[item.id] ?? existing),
+          status: 'error',
+          error: commentError instanceof Error ? commentError.message : 'The comment could not be sent',
+          hasAttempted: true,
+        },
+      }));
+    } finally {
+      setCommentingItemId(null);
+    }
+  }, [commentingItemId, drafts, refresh]);
+
   const handleBootstrap = useCallback(async () => {
     const requestId = bootstrapId ?? createMissionSubmissionId();
     if (!bootstrapId) setBootstrapId(requestId);
@@ -256,6 +301,9 @@ const MissionControlPage = () => {
         onChange={(patch) => handleDraftChange(openItem, patch)}
         onAdoptCurrent={() => handleAdoptCurrent(openItem.id)}
         onSubmit={() => void handleSubmit(openItem)}
+        onComment={() => void handleCommentOnOpen(openItem)}
+        commenting={commentingItemId === openItem.id}
+        commentNotice={commentNotices[openItem.id] ?? null}
       />
     ) : undefined;
     content = (
@@ -279,6 +327,9 @@ const MissionControlPage = () => {
           onDraftChange={handleDraftChange}
           onAdoptCurrent={handleAdoptCurrent}
           onSubmit={(item) => void handleSubmit(item)}
+          onComment={(item) => void handleCommentOnOpen(item)}
+          commentingItemId={commentingItemId}
+          commentNotices={commentNotices}
         />
       </div>
     );

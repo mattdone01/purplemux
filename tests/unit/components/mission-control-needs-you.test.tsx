@@ -478,3 +478,78 @@ describe('every open owner item shows (vel-MC-ACT)', () => {
     expect(card).toContain('completed this action');
   });
 });
+
+describe('Unread agent replies resurface in Needs you and open cards support Ask in thread', () => {
+  it('surfaces unread agent replies on closed items inside Needs you with inline reply and Mark read controls', () => {
+    const answered = question({ id: 'q-count', state: 'resolved', title: 'Production count read', answerId: 'a-1' });
+    const snap: IMissionSnapshot = {
+      ...snapshot([answered]),
+      unreadReplyItems: 1,
+      unreadReplyThreads: [{
+        itemId: 'q-count',
+        workspaceId: 'ws-pay',
+        title: 'Production count read',
+        state: 'resolved',
+        closedAs: null,
+        unreadCount: 1,
+        totalComments: 2,
+        lastReplyId: 'c-agent-1',
+        lastReplyActor: 'ws-pay/tab-1',
+        lastReplyText: 'In plain words: a count run is a read-only check in GitHub.',
+        lastReplyAt: now,
+        answerSummary: 'What is a count run?',
+      }],
+    };
+    const html = render({ snapshot: snap, drafts: {} });
+    expect(html).toMatch(/Needs you<\/h2><span[^>]*>1<\/span>/);
+    expect(html).not.toContain('No confirmed questions need an answer.');
+    expect(html).toContain('data-unread-replies-section');
+    expect(html).toContain('data-unread-reply-card="q-count"');
+    expect(html).toContain('In plain words: a count run is a read-only check in GitHub.');
+    expect(html).toContain('You previously answered:');
+    expect(html).toContain('What is a count run?');
+    expect(html).toContain('data-unread-reply-input="q-count"');
+    expect(html).toContain('data-unread-reply-send="q-count"');
+    expect(html).toContain('data-unread-reply-mark-read="q-count"');
+  });
+
+  it('shows unread agent thread updates inline on an open card without duplicating or double-counting it', () => {
+    const openItem = question({ id: 'q-open', title: 'Draft reply for Billing' });
+    const snap: IMissionSnapshot = {
+      ...snapshot([openItem]),
+      unreadReplyItems: 1,
+      unreadReplyThreads: [{
+        itemId: 'q-open',
+        workspaceId: 'ws-pay',
+        title: 'Draft reply for Billing',
+        state: 'open',
+        closedAs: null,
+        unreadCount: 1,
+        totalComments: 1,
+        lastReplyId: 'c-open-1',
+        lastReplyActor: 'ws-pay/tab-1',
+        lastReplyText: 'DRAFT TEXT: Hi Naveen, thanks for this.',
+        lastReplyAt: now,
+        answerSummary: null,
+      }],
+    };
+    const html = render({ snapshot: snap, drafts: draftsFor([openItem]) });
+    expect(html).toMatch(/Needs you<\/h2><span[^>]*>1<\/span>/);
+    expect(html).toContain('data-open-unread-reply="q-open"');
+    expect(html).toContain('DRAFT TEXT: Hi Naveen, thanks for this.');
+    expect(html).not.toContain('data-unread-replies-section');
+    expect(html).not.toContain('data-unread-reply-card="q-open"');
+  });
+
+  it('offers "Ask in thread (keep open)" on an open card when text is typed with no option chosen', () => {
+    const openItem = question({ id: 'q-ask', title: 'Pick an option' });
+    const withText = { ...createMissionDraft(openItem), text: 'What does option A mean?' };
+    const html = render({ snapshot: snapshot([openItem]), drafts: { 'q-ask': withText }, onComment: () => {} });
+    expect(html).toContain('data-comment-keep-open="q-ask"');
+    expect(html).toContain('Ask in thread (keep open)');
+
+    const withOption = { ...withText, optionIds: ['staged'] };
+    const htmlSelected = render({ snapshot: snapshot([openItem]), drafts: { 'q-ask': withOption }, onComment: () => {} });
+    expect(htmlSelected).not.toContain('data-comment-keep-open');
+  });
+});

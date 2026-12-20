@@ -495,6 +495,20 @@ describe('Recent, thread links and the nav badge', () => {
     expect(html).toContain('href="/mission-control?view=history"');
   });
 
+  it('shows unread reply badge on Your answers rows', async () => {
+    const { YourAnswersSection } = await import('@/components/features/mission-control/receipt-faces');
+    const html = render(<YourAnswersSection snapshot={snapshotOf([
+      item({ id: 'ans-unread', state: 'answered', answerId: 'a-1', thread: { comments: 2, attachments: 0, unreadReplies: 1, lastCommentAt: AT } }),
+    ], {
+      answers: [{
+        id: 'a-1', workspaceId: 'ws-pay', runId: 'run-1', itemId: 'ans-unread', actor: 'owner', submissionId: 's',
+        expectedRevision: 1, appliedRevision: 1, optionIds: ['yes'], text: '', actionCompleted: false, source: 'web', createdAt: AT - 1000,
+      }],
+    })} />);
+    expect(html).toContain('data-your-answer="ans-unread"');
+    expect(html).toContain('data-unread="1"');
+  });
+
   it('labels a Recent item that a close cancelled after the owner answered (R8)', () => {
     const html = render(<RecentSection snapshot={snapshotOf([item({ state: 'cancelled', closedAs: 'record' })])} />);
     expect(html).toContain('>Answered · closed with a record<');
