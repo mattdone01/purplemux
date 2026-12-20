@@ -15,6 +15,7 @@ import { useLayoutStore } from '@/hooks/use-layout';
 import useConfigStore, { type TGitAskProvider } from '@/hooks/use-config-store';
 import useIsMobileDevice from '@/hooks/use-is-mobile-device';
 import { resolveLineHeight } from '@/lib/terminal-line-height';
+import { normalizeAgentTerminalSize, resolveLiveResize } from '@/lib/terminal-size';
 import { toCtrlChar } from '@/lib/terminal-keys';
 import TerminalKeyBar from '@/components/features/workspace/terminal-key-bar';
 import { useShallow } from 'zustand/react/shallow';
@@ -123,7 +124,6 @@ const TERMINAL_FONT_SIZES: Record<string, { normal: number; claudeCode: number }
   large: { normal: 14, claudeCode: 12 },
   'x-large': { normal: 16, claudeCode: 14 },
 };
-const MIN_COLLAPSED_AGENT_ROWS = 40;
 
 const EMPTY_TABS: ITab[] = [];
 
@@ -196,6 +196,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   }, []);
   const effectiveTerminalCollapsed = activeTab?.terminalCollapsed ?? !claudeShowTerminal;
   const [isTerminalCollapsed, setIsTerminalCollapsed] = useState(effectiveTerminalCollapsed);
+  const isTerminalCollapsedRef = useRef(effectiveTerminalCollapsed);
   const [hasEverConnected, setHasEverConnected] = useState(false);
   const [sessionSwitching, setSessionSwitching] = useState(false);
   const sessionSwitchTimerRef = useRef(0);
@@ -256,6 +257,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     activeTabIdRef.current = activeTabId;
     paneCountRef.current = paneCount;
     isFocusedRef.current = isFocused;
+    isTerminalCollapsedRef.current = isTerminalCollapsed;
   });
 
   const fetchAndUpdateCwd = useCallback(async () => {
@@ -450,22 +452,18 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     return true;
   }, []);
 
-  const normalizeTerminalSize = useCallback((cols: number, rows: number, collapsed = isTerminalCollapsed): { cols: number; rows: number } => {
-    if (!isAgentPanel) return { cols, rows };
-    if (!collapsed) {
-      lastVisibleTerminalSizeRef.current = { cols, rows };
-      return { cols, rows };
-    }
-    return {
-      cols,
-      rows: Math.max(rows, lastVisibleTerminalSizeRef.current?.rows ?? 0, MIN_COLLAPSED_AGENT_ROWS),
-    };
-  }, [isAgentPanel, isTerminalCollapsed]);
+  const normalizeTerminalSize = useCallback((cols: number, rows: number, collapsed = isTerminalCollapsedRef.current): { cols: number; rows: number } => {
+    if (!isAgentPanel) return resolveLiveResize(cols, rows) ?? { cols, rows };
+    const { size, nextLastVisible } = normalizeAgentTerminalSize(cols, rows, collapsed, lastVisibleTerminalSizeRef.current);
+    lastVisibleTerminalSizeRef.current = nextLastVisible;
+    return size;
+  }, [isAgentPanel]);
 
   const sendEffectiveResize = useCallback((cols: number, rows: number, collapsed?: boolean) => {
+    if (!isAgentPanel && !resolveLiveResize(cols, rows)) return;
     const size = normalizeTerminalSize(cols, rows, collapsed);
     wsActionsRef.current.sendResize(size.cols, size.rows);
-  }, [normalizeTerminalSize]);
+  }, [isAgentPanel, normalizeTerminalSize]);
 
   const { terminalRef, write, clear, reset, fit, focus, isReady, getBufferText } = useTerminal({
     theme: terminalTheme.colors,
@@ -1167,6 +1165,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     setIsPanelTransitioning(true);
     const next = !isTerminalCollapsed;
     const ratio = activeTab?.terminalRatio ?? 30;
+    isTerminalCollapsedRef.current = next;
     setIsTerminalCollapsed(next);
     suppressTerminalSaveRef.current = true;
     splitGroupRef.current.setLayout(
@@ -1191,6 +1190,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     suppressTerminalSaveRef.current = true;
     if (isAgentPanel) {
       const ratio = activeTab?.terminalRatio ?? 30;
+      isTerminalCollapsedRef.current = effectiveTerminalCollapsed;
       setIsTerminalCollapsed(effectiveTerminalCollapsed);
       splitGroupRef.current.setLayout(
         effectiveTerminalCollapsed
@@ -1334,6 +1334,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
             const patch: { terminalRatio?: number; terminalCollapsed?: boolean } = {};
             if (collapsed !== effectiveTerminalCollapsed) {
               patch.terminalCollapsed = collapsed;
+              isTerminalCollapsedRef.current = collapsed;
               setIsTerminalCollapsed(collapsed);
             }
             if (!collapsed) {

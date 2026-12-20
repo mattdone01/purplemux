@@ -20,6 +20,12 @@ import { agentTmuxSocketDir } from '@/lib/tmux-socket-dir';
 import { agentHome } from '@/lib/homes';
 import { ensureTabToken, type ITabIdentity } from '@/lib/tab-token';
 import { createLogger } from '@/lib/logger';
+import {
+  DEFAULT_TERMINAL_COLS,
+  DEFAULT_TERMINAL_ROWS,
+  MIN_USABLE_COLS,
+  MIN_USABLE_ROWS,
+} from '@/lib/terminal-size';
 import { isLinux } from '@/lib/platform';
 import { TMUX_SOCKET } from '@/lib/tmux-socket';
 import { getProcessArgs, readChildPids, type TStrictRuntimeObservation } from '@/lib/process-utils';
@@ -1717,6 +1723,35 @@ export const capturePaneContentWithHistory = async (
     return stdout;
   } catch {
     return null;
+  }
+};
+
+/**
+ * Permanently restores an unattached tmux window that was previously crushed below a usable
+ * agent composer height (for example 205x1 from a collapsed panel). Leaves attached or already
+ * usable windows untouched; unsets `window-size` afterward so future browser attaches still resize.
+ */
+export const healCollapsedDetachedPane = async (sessionName: string): Promise<boolean> => {
+  try {
+    const { stdout } = await runTmux(sessionName, [
+      'display-message', '-p', '-t', sessionName, '#{session_attached} #{pane_width} #{pane_height}',
+    ]);
+    const parts = stdout.trim().split(/\s+/);
+    const attached = parseInt(parts[0] ?? '', 10);
+    const width = parseInt(parts[1] ?? '', 10);
+    const height = parseInt(parts[2] ?? '', 10);
+    if (!Number.isFinite(attached) || !Number.isFinite(width) || !Number.isFinite(height)) return false;
+    if (attached > 0) return false;
+    if (width >= MIN_USABLE_COLS && height >= MIN_USABLE_ROWS) return false;
+
+    const targetCols = width >= MIN_USABLE_COLS ? width : DEFAULT_TERMINAL_COLS;
+    const targetRows = height >= MIN_USABLE_ROWS ? height : DEFAULT_TERMINAL_ROWS;
+    await runTmux(sessionName, ['resize-window', '-t', sessionName, '-x', String(targetCols), '-y', String(targetRows)]);
+    await runTmux(sessionName, ['set-window-option', '-u', '-t', sessionName, 'window-size']).catch(() => {});
+    log.info({ sessionName, from: `${width}x${height}`, to: `${targetCols}x${targetRows}` }, 'healed collapsed detached pane');
+    return true;
+  } catch {
+    return false;
   }
 };
 

@@ -32,6 +32,12 @@ import {
 import { createSelectionTracker } from '@/lib/terminal-selection';
 import { isSessionRestarting } from '@/lib/tab-lifecycle';
 import { reconcileTabCwd } from '@/lib/layout-store';
+import {
+  DEFAULT_TERMINAL_COLS,
+  DEFAULT_TERMINAL_ROWS,
+  resolveAttachSize,
+  resolveLiveResize,
+} from '@/lib/terminal-size';
 import { createLogger } from '@/lib/logger';
 import { sessionUsesTypedDelivery } from '@/lib/agent-prompt-delivery';
 import { remoteTmuxCommand, sshArgv } from '@/lib/remote-host';
@@ -327,8 +333,8 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     write: (data) => { ptyProcess?.write(data); },
     usesTyped: () => sessionUsesTypedDelivery(sessionName),
   });
-  let currentCols = 80;
-  let currentRows = 24;
+  let currentCols = DEFAULT_TERMINAL_COLS;
+  let currentRows = DEFAULT_TERMINAL_ROWS;
   const selection = createSelectionTracker({
     list: () => listPasteBuffers(sessionName),
     read: (name) => readPasteBuffer(sessionName, name),
@@ -350,7 +356,8 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     if (!ptyProcess) {
       if (msg.type === MSG_RESIZE && msg.payload.length >= 4) {
         const view = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength);
-        pending.resize = { cols: view.getUint16(0), rows: view.getUint16(2) };
+        const next = resolveLiveResize(view.getUint16(0), view.getUint16(2));
+        if (next) pending.resize = next;
       } else if ((msg.type === MSG_STDIN || msg.type === MSG_WEB_STDIN) && msg.payload.length > 0) {
         log.warn({ sessionName }, 'terminal input refused before tmux attachment completed');
         if (ws.readyState === WebSocket.OPEN) {
@@ -379,19 +386,18 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
       case MSG_RESIZE: {
         if (msg.payload.length >= 4) {
           const view = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength);
-          const newCols = view.getUint16(0);
-          const newRows = view.getUint16(2);
-          if (newCols > 0 && newRows > 0) {
+          const next = resolveLiveResize(view.getUint16(0), view.getUint16(2));
+          if (next) {
             if (conn) {
-              const sizeChanged = conn.currentCols !== newCols || conn.currentRows !== newRows;
-              conn.currentCols = newCols;
-              conn.currentRows = newRows;
+              const sizeChanged = conn.currentCols !== next.cols || conn.currentRows !== next.rows;
+              conn.currentCols = next.cols;
+              conn.currentRows = next.rows;
               if (!conn.capturePaused) {
-                ptyProcess.resize(newCols, newRows);
+                ptyProcess.resize(next.cols, next.rows);
                 if (sizeChanged) startThrottleWindow('resize');
               }
             } else {
-              ptyProcess.resize(newCols, newRows);
+              ptyProcess.resize(next.cols, next.rows);
             }
           }
         }
@@ -471,8 +477,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     // A remote tmux server may have outlived this server's restart: its first attach re-reads this tmux.conf.
     if (remoteHost) await refreshRemoteConfig(remoteHost);
     if (ws.readyState !== WebSocket.OPEN) return;
-    currentCols = urlCols > 0 ? urlCols : (pending.resize?.cols || 80);
-    currentRows = urlRows > 0 ? urlRows : (pending.resize?.rows || 24);
+    ({ cols: currentCols, rows: currentRows } = resolveAttachSize(urlCols, urlRows, pending.resize));
     try {
       ptyProcess = attachToSession(sessionName, currentCols, currentRows, remoteHost);
     } catch (err) {
@@ -482,8 +487,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     }
   } else {
     sessionName = defaultSessionName();
-    currentCols = urlCols > 0 ? urlCols : (pending.resize?.cols || 80);
-    currentRows = urlRows > 0 ? urlRows : (pending.resize?.rows || 24);
+    ({ cols: currentCols, rows: currentRows } = resolveAttachSize(urlCols, urlRows, pending.resize));
     try {
       await createSession(sessionName, currentCols, currentRows);
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -495,7 +499,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     }
   }
 
-  if (pending.resize && pending.resize.cols > 0 && pending.resize.rows > 0) {
+  if (pending.resize && (pending.resize.cols !== currentCols || pending.resize.rows !== currentRows)) {
     currentCols = pending.resize.cols;
     currentRows = pending.resize.rows;
     ptyProcess.resize(currentCols, currentRows);

@@ -30,6 +30,7 @@ import useTabStore, { getInitialTabStateFromLayoutTab, selectSessionView } from 
 import { useLayoutStore } from '@/hooks/use-layout';
 import useConfigStore, { type TGitAskProvider } from '@/hooks/use-config-store';
 import { resolveLineHeight } from '@/lib/terminal-line-height';
+import { normalizeAgentTerminalSize, resolveLiveResize } from '@/lib/terminal-size';
 import useTrustPromptDetector from '@/hooks/use-trust-prompt-detector';
 import useCodexUpdatePromptDetector from '@/hooks/use-codex-update-prompt-detector';
 import { useAgentInstallCheck, type TAgentInstallProvider } from '@/hooks/use-agent-install-check';
@@ -280,6 +281,16 @@ const MobileSurfaceView = ({
     return true;
   }, []);
 
+  const sendEffectiveResize = useCallback((cols: number, rows: number) => {
+    if (isAgentPanel) {
+      const { size } = normalizeAgentTerminalSize(cols, rows, true, null);
+      wsActionsRef.current.sendResize(size.cols, size.rows);
+      return;
+    }
+    const next = resolveLiveResize(cols, rows);
+    if (next) wsActionsRef.current.sendResize(next.cols, next.rows);
+  }, [isAgentPanel]);
+
   const { terminalRef, write, clear, reset, fit, focus, isReady, getBufferText } = useTerminal({
     theme: terminalTheme.colors,
     onSelectionArm: () => wsActionsRef.current.armSelection(),
@@ -288,7 +299,7 @@ const MobileSurfaceView = ({
     lineHeight: resolveLineHeight(configLineHeight, configLineHeightCustom),
     onInput: (data) => wsActionsRef.current.sendStdin(data),
     onResize: (cols, rows) => {
-      wsActionsRef.current.sendResize(cols, rows);
+      sendEffectiveResize(cols, rows);
       if (waitingForResizeRef.current) {
         if (showTimerRef.current) clearTimeout(showTimerRef.current);
         showTimerRef.current = setTimeout(() => {
@@ -384,7 +395,7 @@ const MobileSurfaceView = ({
       const tabId = activeTabIdRef.current;
       if (tabId) useTabStore.getState().setTerminalConnected(tabId, true);
       const { cols, rows } = termActionsRef.current.fit();
-      wsActionsRef.current.sendResize(cols, rows);
+      sendEffectiveResize(cols, rows);
       // After a lost attach the session is read again only once an attach holds (later_runner_down_ui (4)).
       if (!open.reattaching) fetchAndUpdateCwd();
     },
@@ -456,7 +467,7 @@ const MobileSurfaceView = ({
     if (!isReady || status !== 'connected') return;
     const timer = setTimeout(() => {
       const { cols, rows } = fit();
-      wsActionsRef.current.sendResize(cols, rows);
+      sendEffectiveResize(cols, rows);
     }, 300);
     return () => clearTimeout(timer);
   }, [status]); // eslint-disable-line react-hooks/exhaustive-deps

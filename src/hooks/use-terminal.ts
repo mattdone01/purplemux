@@ -158,6 +158,10 @@ const useTerminal = ({
     const fitAddon = fitAddonRef.current;
     const terminal = terminalInstance.current;
     if (!fitAddon || !terminal) return { cols: 80, rows: 24 };
+    const host = terminal.element?.parentElement;
+    if (!host || host.clientWidth === 0 || host.clientHeight === 0) {
+      return { cols: terminal.cols, rows: terminal.rows };
+    }
 
     fitAddon.fit();
     return { cols: terminal.cols, rows: terminal.rows };
@@ -278,6 +282,7 @@ const useTerminal = ({
       });
 
       const doFit = () => {
+        if (containerNode.clientWidth === 0 || containerNode.clientHeight === 0) return;
         fitAddon.fit();
         callbacksRef.current.onResize?.(terminal.cols, terminal.rows);
       };
@@ -365,6 +370,8 @@ const useTerminal = ({
     if (!terminal || !fontSize || !lineHeight) return;
     terminal.options.fontSize = fontSize;
     terminal.options.lineHeight = lineHeight;
+    const host = terminal.element?.parentElement;
+    if (!host || host.clientWidth === 0 || host.clientHeight === 0) return;
     fitAddonRef.current?.fit();
     callbacksRef.current.onResize?.(terminal.cols, terminal.rows);
   }, [fontSize, lineHeight]);
