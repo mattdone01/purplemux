@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sessionActorFromPayload, signSessionToken, verifySessionToken } from '@/lib/auth';
 import { clearAuthCredentials, setAuthCredentials } from '@/lib/auth-secret-holder';
 import { agentDisplayName, panelTypeForProviderId, providerIdForPanelType } from '@/lib/agent-panel-types';
@@ -17,6 +17,7 @@ import { parseAgyToolActivity, translateAgyHookEvent } from '@/lib/providers/agy
 import { summarizeAgyEntries } from '@/lib/providers/agy/runtime-snapshot';
 import { hasEmptyAgentComposer } from '@/lib/composer-readiness';
 import { extractAgySessionId, matchesAgyArgs } from '@/lib/providers/agy/session-detection';
+import { agyNeedsFileTokenStorage, checkAgyLogin } from '@/lib/providers/agy/preflight';
 import {
   findAgySessionByPid,
   isAgyNotFullyIdle,
@@ -43,6 +44,7 @@ const makeTempDir = async (): Promise<string> => {
 };
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -543,5 +545,38 @@ describe('cross-vendor advisor role and named operator JWT identity', () => {
     const page = await readAgyEntriesBefore(makeSource(compactPath), 2, 10, makeSource(fullPath));
     const earlyEntry = page.entries.find((e) => e.type === 'assistant-message');
     expect(earlyEntry?.type === 'assistant-message' ? earlyEntry.markdown : null).toBe(earlyFull);
+  });
+});
+
+describe('agy login on a host with no OS keyring', () => {
+  const tokenPaths = (dir: string) => [path.join(dir, 'antigravity-oauth-token-unified'), path.join(dir, 'antigravity-oauth-token')];
+
+  it('counts the unified token agy 1.6 writes, and the legacy name, as a login', async () => {
+    vi.stubEnv('GEMINI_API_KEY', '');
+    const dir = await makeTempDir();
+    const [unified, legacy] = tokenPaths(dir);
+
+    expect(await checkAgyLogin([unified, legacy])).toBe(false);
+
+    await fs.writeFile(unified, '{}');
+    expect(await checkAgyLogin([unified, legacy])).toBe(true);
+
+    await fs.rm(unified);
+    await fs.writeFile(legacy, '{}');
+    expect(await checkAgyLogin([unified, legacy])).toBe(true);
+  });
+
+  it('names an SSH connection for agy only when its login is a token file and the server has none', async () => {
+    const dir = await makeTempDir();
+    const [unified] = tokenPaths(dir);
+    vi.stubEnv('SSH_CONNECTION', '');
+
+    expect(await agyNeedsFileTokenStorage(unified)).toBe(false);
+
+    await fs.writeFile(unified, '{}');
+    expect(await agyNeedsFileTokenStorage(unified)).toBe(true);
+
+    vi.stubEnv('SSH_CONNECTION', '10.0.0.1 50000 10.0.0.2 22');
+    expect(await agyNeedsFileTokenStorage(unified)).toBe(false);
   });
 });
