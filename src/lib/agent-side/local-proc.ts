@@ -191,39 +191,132 @@ export const limiter = (max: number) => {
  * the side's own that it read, with this marker or without it; or one of the side's own that it could not read to the
  * end, with the parent and the start time its first stat gave (null when that stat could not be read).
  */
-type TFindSeen = { kind: 'other' } | { kind: 'marked' } | { kind: 'clean' } | { kind: 'unread'; ppid: number | null; start: string | null };
+type TFindSeen =
+  | { kind: 'other' }
+  | { kind: 'marked' }
+  | { kind: 'clean'; start: string }
+  | { kind: 'unread'; ppid: number | null; start: string | null };
 
 const OTHER: TFindSeen = { kind: 'other' };
 const MARKED: TFindSeen = { kind: 'marked' };
-const CLEAN: TFindSeen = { kind: 'clean' };
 
 /** The most parents the walk reads; past it the process counts. */
 export const FIND_WALK_MAX = 64;
 
 /**
- * Whether an unread process could hold the scan's marker (the lead's ruling (F) on #223 r1 (2)), from what the scan
- * already read, with no new read:
- * - one that started before `startedAfter` (the pane shell's start) did not inherit the tab's marker: it does not count;
- * - else the walk up its parents: a parent with the marker, or only unread parents up to pid 1, a parent of another
- *   user, or a parent the scan did not list (gone, new, the side itself, which sets markers by explicit environment),
- *   count; the first parent read without the marker did not pass it on, so the process does not count.
- * It fails closed: an unknown start or parent goes on as unread, and a cycle or more than FIND_WALK_MAX parents counts.
+ * The cgroup v2 unified path (`0::<path>`) of a /proc/<pid>/cgroup file, or null when absent (cgroup v1, unreadable,
+ * or malformed). Only unified v2 paths are compared; anything else fails closed.
  */
-export const couldHoldMarker = (
+export const parseCgroupV2 = (raw: string): string | null => {
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('0::/')) return line.slice(3).trimEnd();
+  }
+  return null;
+};
+
+const inCgroupSubtree = (cgroup: string, root: string): boolean =>
+  cgroup === root || cgroup.startsWith(`${root}/`);
+
+/**
+ * Whether `cgroup` is provably outside the agent side's own service/session hierarchy, so a root-parented (`ppid <= 1`)
+ * process there cannot be an orphaned child of a tab owned by this side:
+ * - a system/machine unit (`/system.slice/<unit>` or `/machine.slice/<unit>`, e.g. `smbd.service`, `ssh.service`,
+ *   `containerd.service`, `docker-*.scope`) is foreign unless the agent side itself runs in that same unit;
+ * - when the walk crossed another user's process (e.g. a root `sshd-session` orphaned by an `sshd` reload), another
+ *   user's slice (`/user.slice/user-<otherUid>.slice/...`) or a login session scope
+ *   (`/user.slice/user-<uid>.slice/session-<id>.scope`) distinct from the side's own user manager / session scope is
+ *   also foreign.
+ * Everything else (including `/`, bare slices, same user manager, or same session scope) fails closed (`false`).
+ */
+export const isForeignCgroup = (cgroup: string, selfCgroup: string, euid: number, viaOtherUser: boolean): boolean => {
+  const sysUnit = /^(\/(?:system|machine)\.slice\/[^/]+)(?:\/|$)/.exec(cgroup)?.[1];
+  if (sysUnit) return !inCgroupSubtree(selfCgroup, sysUnit);
+  if (!viaOtherUser) return false;
+  const userSlice = /^(\/user\.slice\/user-(\d+)\.slice)(?:\/|$)/.exec(cgroup);
+  if (userSlice && Number(userSlice[2]) !== euid) return !inCgroupSubtree(selfCgroup, userSlice[1]);
+  const sessionScope = /^(\/user\.slice\/user-\d+\.slice\/session-[^/]+\.scope)(?:\/|$)/.exec(cgroup)?.[1];
+  if (sessionScope) {
+    const selfUserMgr = `/user.slice/user-${euid}.slice/user@${euid}.service`;
+    const selfSessionScope = /^(\/user\.slice\/user-\d+\.slice\/session-[^/]+\.scope)(?:\/|$)/.exec(selfCgroup)?.[1];
+    if (inCgroupSubtree(selfCgroup, selfUserMgr) || (selfSessionScope !== undefined && selfSessionScope !== sessionScope)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+interface IOtherAncestor {
+  ppid: number;
+  startTime: string;
+  cgroup: string | null;
+}
+
+interface IMarkerWalkLookup {
+  euid: number;
+  selfCgroup: () => Promise<string | null>;
+  otherAncestor: (pid: number) => Promise<IOtherAncestor | null>;
+  unreadCgroup: (pid: number, expectStart: string) => Promise<string | null>;
+}
+
+/**
+ * Whether an unread process could hold the scan's marker (the lead's ruling (F) on #223 r1 (2)):
+ * - one that started before `startedAfter` (the pane shell's start) did not inherit the tab's marker: it does not count;
+ * - else the walk up its parents: a parent with the marker, a parent the scan did not list (gone, new, the side itself,
+ *   which sets markers by explicit environment), or a chain reaching pid 1 inside a non-foreign cgroup count; the first
+ *   readable parent without the marker did not pass it on, so the process does not count.
+ * - when the walk hits a process of another user (e.g. root `sshd-session`, `smbd`, `containerd-shim`, or `sudo`), its
+ *   stat is read lazily to continue walking up its parents (checking start-time monotonicity to reject recycled pids);
+ *   only when the chain terminates at pid 1 in a provably foreign systemd unit/session cgroup does it not count.
+ * It fails closed: an unknown start, unreadable stat, missing/v1 cgroup, cycle, or walk past FIND_WALK_MAX counts.
+ */
+export const couldHoldMarker = async (
   pid: number,
   entry: Extract<TFindSeen, { kind: 'unread' }>,
   seen: ReadonlyMap<number, TFindSeen>,
   startedAfter: string | undefined,
-): boolean => {
+  lookup: IMarkerWalkLookup,
+): Promise<boolean> => {
   if (startedAfter !== undefined && entry.start !== null && BigInt(entry.start) < BigInt(startedAfter)) return false;
   const visited = new Set([pid]);
+  let currentPid = pid;
+  let currentStart = entry.start;
   let parent = entry.ppid;
+  let viaOtherUser = false;
+
+  const isForeignAtRoot = async (rootCgroup: string | null): Promise<boolean> => {
+    if (rootCgroup === null) return false;
+    const selfCgroup = await lookup.selfCgroup();
+    return selfCgroup !== null && isForeignCgroup(rootCgroup, selfCgroup, lookup.euid, viaOtherUser);
+  };
+
   for (let depth = 0; depth < FIND_WALK_MAX; depth += 1) {
-    if (parent === null || parent <= 1 || visited.has(parent)) return true;
+    if (parent === null) return true;
+    if (parent <= 1) {
+      if (currentStart === null) return true;
+      const cgroup = await lookup.unreadCgroup(currentPid, currentStart);
+      return !(await isForeignAtRoot(cgroup));
+    }
+    if (visited.has(parent)) return true;
     visited.add(parent);
     const above = seen.get(parent);
-    if (above === undefined || above.kind === 'other' || above.kind === 'marked') return true;
-    if (above.kind === 'clean') return false;
+    if (above === undefined || above.kind === 'marked') return true;
+    if (above.kind === 'clean') {
+      if (viaOtherUser && (currentStart === null || BigInt(above.start) > BigInt(currentStart))) return true;
+      return false;
+    }
+    if (above.kind === 'other') {
+      if (currentStart === null) return true;
+      const other = await lookup.otherAncestor(parent);
+      if (other === null || BigInt(other.startTime) > BigInt(currentStart)) return true;
+      viaOtherUser = true;
+      currentPid = parent;
+      currentStart = other.startTime;
+      if (other.ppid <= 1) return !(await isForeignAtRoot(other.cgroup));
+      parent = other.ppid;
+      continue;
+    }
+    currentPid = parent;
+    currentStart = above.start;
     parent = above.ppid;
   }
   return true;
@@ -397,7 +490,7 @@ export const localProcOn = (io: ILocalProcIo) => {
           return null;
         }
         if (!environHasEntry(head.data, marker.name, marker.value)) {
-          seen.set(pid, CLEAN);
+          seen.set(pid, { kind: 'clean', start: first.startTime });
           return null;
         }
         seen.set(pid, MARKED);
@@ -420,11 +513,57 @@ export const localProcOn = (io: ILocalProcIo) => {
         found.push(match);
       }
     }
+    const readCgroup = async (pid: number): Promise<string | null> => {
+      const raw = await orNull(() => io.readFile(`/proc/${String(pid)}/cgroup`));
+      return raw ? parseCgroupV2(raw.toString('utf-8')) : null;
+    };
+    let selfCgroupPromise: Promise<string | null> | undefined;
+    const otherCache = new Map<number, Promise<IOtherAncestor | null>>();
+    const unreadCgroupCache = new Map<number, Promise<string | null>>();
+    const lookup: IMarkerWalkLookup = {
+      euid,
+      selfCgroup: () => {
+        if (!selfCgroupPromise) selfCgroupPromise = readCgroup(io.selfPid);
+        return selfCgroupPromise;
+      },
+      otherAncestor: (pid) => {
+        let cached = otherCache.get(pid);
+        if (!cached) {
+          cached = (async () => {
+            const base = `/proc/${String(pid)}`;
+            const first = await statOf(base);
+            if (first === 'gone' || first === null) return null;
+            const owner = await orNull(() => io.ownerUid(base));
+            if (owner === null || owner === euid) return null;
+            const cgroup = first.ppid <= 1 ? await readCgroup(pid) : null;
+            const last = await statOf(base);
+            if (last === 'gone' || last === null || last.startTime !== first.startTime) return null;
+            return { ppid: first.ppid, startTime: first.startTime, cgroup };
+          })();
+          otherCache.set(pid, cached);
+        }
+        return cached;
+      },
+      unreadCgroup: (pid, expectStart) => {
+        let cached = unreadCgroupCache.get(pid);
+        if (!cached) {
+          cached = (async () => {
+            const cgroup = await readCgroup(pid);
+            if (cgroup === null) return null;
+            const last = await statOf(`/proc/${String(pid)}`);
+            if (last === 'gone' || last === null || last.startTime !== expectStart) return null;
+            return cgroup;
+          })();
+          unreadCgroupCache.set(pid, cached);
+        }
+        return cached;
+      },
+    };
     let unread = unreadMarked;
     for (const [pid, entry] of seen) {
       if (entry.kind !== 'unread') continue;
       // A scan with no marker reads no environ: each of the side's own processes it could not read counts.
-      if (!marker || couldHoldMarker(pid, entry, seen, request.startedAfter)) unread += 1;
+      if (!marker || await couldHoldMarker(pid, entry, seen, request.startedAfter, lookup)) unread += 1;
     }
     return { matches: found, unread };
   };

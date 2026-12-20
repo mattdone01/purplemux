@@ -9,7 +9,7 @@ import { createLogger } from '@/lib/logger';
 import { findTab } from '@/lib/cli-utils';
 import { RemoteHostError } from '@/lib/remote-host';
 import type { ITab } from '@/types/terminal';
-import { remoteHostUnreachableBody } from '@/lib/cli-error';
+import { PendingWorkRetainedError, pendingWorkRetainedBody, remoteHostUnreachableBody } from '@/lib/cli-error';
 
 const log = createLogger('layout');
 
@@ -29,6 +29,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       found = await removeTabFromPane(wsId, paneId, tabId);
     } catch (err) {
       if (err instanceof RemoteHostError) return res.status(503).json(remoteHostUnreachableBody(err));
+      if (err instanceof PendingWorkRetainedError) return res.status(409).json(pendingWorkRetainedBody(err));
       throw err;
     }
     if (!found) {

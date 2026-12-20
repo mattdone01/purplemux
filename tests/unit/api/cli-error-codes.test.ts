@@ -195,4 +195,17 @@ describe('DELETE answers ok as the layout reports it', () => {
     expect(response.statusCode).toBe(200);
     expect(response.body).toEqual({ ok });
   });
+
+  it('answers 409 pending-work-retained when pending work blocks the close', async () => {
+    const { PendingWorkRetainedError } = await import('@/lib/cli-error');
+    layout.closeTab.mockRejectedValueOnce(new PendingWorkRetainedError());
+
+    const response = await call('@/pages/api/cli/tabs/[tabId]/index', 'DELETE');
+
+    expect(response.statusCode).toBe(409);
+    expect(response.body).toEqual({
+      error: 'Pending work retained: process reap or session absence is unconfirmed',
+      code: 'pending-work-retained',
+    });
+  });
 });

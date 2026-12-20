@@ -144,4 +144,18 @@ describe('routes a remote tab reaches (ADR-0022, review r1)', () => {
     expect(state.statusCode).toBe(503);
     expect(state.body).toMatchObject(UNREACHABLE);
   });
+
+  it.each([
+    ['UI tab close', '@/pages/api/layout/pane/[paneId]/tabs/[tabId]', 'DELETE', { paneId: 'pane-p', tabId: 'tab-l', workspace: 'ws-a' }, 'removeTabFromPane'],
+    ['pane close', '@/pages/api/layout/pane/[paneId]', 'DELETE', { paneId: 'pane-p', workspace: 'ws-a' }, 'closePaneInLayout'],
+  ] as const)('%s answers 409 pending-work-retained when pending work blocks the close', async (_label, route, method, query, fn) => {
+    const { PendingWorkRetainedError } = await import('@/lib/cli-error');
+    (fx[fn] as unknown as { mockRejectedValueOnce: (e: unknown) => void }).mockRejectedValueOnce(new PendingWorkRetainedError());
+    const state = await call(route, method, query);
+    expect(state.statusCode).toBe(409);
+    expect(state.body).toEqual({
+      error: 'Pending work retained: process reap or session absence is unconfirmed',
+      code: 'pending-work-retained',
+    });
+  });
 });

@@ -37,3 +37,21 @@ export const targetChangedBody = (tabId: string) => ({
   code: 'target-changed' as const,
   tabId,
 });
+
+/**
+ * A tab with pending orchestration work could not confirm its runtime/processes were fully reaped:
+ * the tab is kept in the layout and close routes answer 409 Conflict instead of an unhandled 500.
+ */
+export class PendingWorkRetainedError extends Error {
+  readonly code = 'pending-work-retained' as const;
+
+  constructor(message = 'Pending work retained: process reap or session absence is unconfirmed') {
+    super(message);
+    this.name = 'PendingWorkRetainedError';
+  }
+}
+
+export const pendingWorkRetainedBody = (err: { message: string }) => ({
+  error: err.message,
+  code: 'pending-work-retained' as const,
+});

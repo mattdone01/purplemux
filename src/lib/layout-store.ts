@@ -12,6 +12,7 @@ import { createLogger } from '@/lib/logger';
 import { emitTabClosing, hasKnownTabs, isSessionRestarting, observeLayoutTabs, observeWorkspaceRemoved } from '@/lib/tab-lifecycle';
 import { findTabIdBySession, revokeTabToken } from '@/lib/tab-token';
 import { forgetSessionHost, registerSessionHost, sessionHostOf } from '@/lib/session-host';
+import { PendingWorkRetainedError } from '@/lib/cli-error';
 import { RemoteHostError } from '@/lib/remote-host';
 import {
   collectPanes,
@@ -549,7 +550,7 @@ const requireAbandonedRuntime = async (sessionName: string, reap: IReapResult | 
   // #212 r1 (1)): a busy tab is kept, as a restart is not confirmed.
   if (!reap || (reap.reaper !== 'linux' && reap.reaper !== 'remote') || reap.survivors.length || reap.unread || reap.unknown.length
     || (!confirmedGone && (await observeSessionStrict(sessionName)).state !== 'absent')) {
-    throw new Error('Pending work retained: process reap or session absence is unconfirmed');
+    throw new PendingWorkRetainedError();
   }
 };
 
@@ -560,7 +561,7 @@ const removeClosedTab = async (
   tabInfo: { sessionName: string; panelType: TPanelType | undefined; pending: boolean; sinceMs?: number },
   opts: { keepProcesses?: boolean },
 ): Promise<ICloseTabResult> => {
-  if (tabInfo.pending && opts.keepProcesses) throw new Error('Pending work requires a confirmed process reap');
+  if (tabInfo.pending && opts.keepProcesses) throw new PendingWorkRetainedError('Pending work requires a confirmed process reap');
   const reap = tabInfo.panelType !== 'web-browser'
     ? await killSession(tabInfo.sessionName, {
       tabId, keepProcesses: opts.keepProcesses, ...(tabInfo.sinceMs === undefined ? {} : { tabSinceMs: tabInfo.sinceMs }),

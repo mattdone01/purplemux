@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
-  filterEnviron, HEAD_CHUNK_BYTES, limiter, localProcOn, NODE_PROC_IO, parseProcStat, readHeadFrom, type IHeadReader, type ILocalProcIo,
+  filterEnviron, HEAD_CHUNK_BYTES, isForeignCgroup, limiter, localProcOn, NODE_PROC_IO, parseCgroupV2, parseProcStat, readHeadFrom, type IHeadReader, type ILocalProcIo,
 } from '@/lib/agent-side/local-proc';
 import {
   AGENT_PROC_ARGV_BYTES,
@@ -41,6 +41,7 @@ interface IFake {
   cmdline?: Buffer | Error;
   environ?: Buffer | Error;
   cwd?: string | Error;
+  cgroup?: string | Error;
   /** tid to its children file content; a function runs at the read (a thread that exits while it is read). */
   tasks?: Record<string, string | Error | (() => string | Error)>;
   stat?: Error;
@@ -77,6 +78,7 @@ const fakeIo = (procs: Record<number, IFake>, extra: Partial<ILocalProcIo> = {})
         return Buffer.from(statLine(pid, p, start));
       }
       if (rest === 'comm') return Buffer.from(`${value(p.comm)}\n`);
+      if (rest === 'cgroup') return Buffer.from(`${value(p.cgroup)}\n`);
       const task = /^task\/(\d+)\/children$/.exec(rest);
       if (task) {
         const file = p.tasks?.[task[1]];
@@ -565,6 +567,102 @@ describe('procFind: which unread processes count (ruling F)', () => {
       },
     });
     expect(await fake.procFind(bounded)).toEqual({ matches: [{ pid: 50, startTime: PANE }], unread: 1 });
+  });
+
+  describe('other-user ancestors and cgroup v2 isolation (sshd, smbd, docker vs sudo)', () => {
+    const SELF_USER_MGR = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/purplemux.service';
+    const TAB_SCOPE = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1111.scope';
+    const hostWithCgroup = (selfCgroup = SELF_USER_MGR): Record<number, IFake> => ({
+      ...host(),
+      7: { cgroup: selfCgroup },
+    });
+
+    it('parses cgroup v2 unified paths and rejects v1/malformed inputs', () => {
+      expect(parseCgroupV2('0::/system.slice/smbd.service\n')).toBe('/system.slice/smbd.service');
+      expect(parseCgroupV2('12:pids:/user.slice\n0::/user.slice/user-1000.slice/session-1.scope\n')).toBe('/user.slice/user-1000.slice/session-1.scope');
+      expect(parseCgroupV2('1:name=systemd:/system.slice/smbd.service\n')).toBeNull();
+      expect(parseCgroupV2('')).toBeNull();
+    });
+
+    it('isForeignCgroup distinguishes foreign system/session units and fails closed on shared or ambiguous paths', () => {
+      const selfUser = '/user.slice/user-1000.slice/user@1000.service/app.slice/purplemux.service';
+      expect(isForeignCgroup('/system.slice/smbd.service', selfUser, 1000, true)).toBe(true);
+      expect(isForeignCgroup('/system.slice/docker-abc.scope', selfUser, 1000, false)).toBe(true);
+      expect(isForeignCgroup('/machine.slice/vm-1.scope', selfUser, 1000, false)).toBe(true);
+      expect(isForeignCgroup('/system.slice/purplemux.service', '/system.slice/purplemux.service', 1000, true)).toBe(false);
+      expect(isForeignCgroup('/system.slice', selfUser, 1000, true)).toBe(false);
+      expect(isForeignCgroup('/', selfUser, 1000, true)).toBe(false);
+      expect(isForeignCgroup('/user.slice/user-1000.slice/session-42.scope', selfUser, 1000, true)).toBe(true);
+      expect(isForeignCgroup('/user.slice/user-1000.slice/session-42.scope', selfUser, 1000, false)).toBe(false);
+      expect(isForeignCgroup('/user.slice/user-1000.slice/session-42.scope', '/user.slice/user-1000.slice/session-99.scope', 1000, true)).toBe(true);
+      expect(isForeignCgroup('/user.slice/user-1000.slice/session-42.scope', '/user.slice/user-1000.slice/session-42.scope', 1000, true)).toBe(false);
+      expect(isForeignCgroup('/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1.scope', selfUser, 1000, true)).toBe(false);
+      expect(isForeignCgroup('/user.slice/user-1001.slice/user@1001.service', selfUser, 1000, true)).toBe(true);
+    });
+
+    it('excludes post-tab sshd-session/sftp-server, smbd, and docker container processes in foreign systemd units', async () => {
+      expect(await unreadOf({
+        ...hostWithCgroup(),
+        // sshd-session + sftp-server spawned after the tab, under root sshd-session -> root sshd (/system.slice/ssh.service)
+        300: { uid: 0, ppid: 1, start: '900', cgroup: '0::/system.slice/ssh.service' },
+        301: { uid: 0, ppid: 300, start: '1200', cgroup: '0::/user.slice/user-1000.slice/session-99.scope' },
+        302: { ppid: 301, start: '1201', environ: DENIED, cgroup: '0::/user.slice/user-1000.slice/session-99.scope' },
+        303: { ppid: 302, start: '1202', environ: DENIED, cgroup: '0::/user.slice/user-1000.slice/session-99.scope' },
+        // orphaned sshd-session whose root sshd reloaded (ppid=1 in a login session scope, side is in user@1000.service)
+        310: { uid: 0, ppid: 1, start: '1250', cgroup: '0::/user.slice/user-1000.slice/session-100.scope' },
+        311: { ppid: 310, start: '1251', environ: DENIED, cgroup: '0::/user.slice/user-1000.slice/session-100.scope' },
+        // smbd master + worker both started AFTER the tab in /system.slice/smbd.service
+        320: { uid: 0, ppid: 1, start: '1300', cgroup: '0::/system.slice/smbd.service' },
+        321: { ppid: 320, start: '1350', environ: DENIED, cgroup: '0::/system.slice/smbd.service' },
+        // docker container (java -> kc.sh -> containerd-shim) started AFTER the tab
+        330: { uid: 0, ppid: 1, start: '1400', cgroup: '0::/system.slice/containerd.service' },
+        331: { ppid: 330, start: '1401', environ: DENIED, cgroup: '0::/system.slice/docker-abc.scope' },
+        332: { ppid: 331, start: '1402', environ: DENIED, cgroup: '0::/system.slice/docker-abc.scope' },
+        // direct init-parented container process in /system.slice/docker-*.scope
+        333: { ppid: 1, start: '1410', environ: DENIED, cgroup: '0::/system.slice/docker-def.scope' },
+        // unrelated clean shell running sudo -> unread euid child
+        340: { ppid: 1, start: '1100', environ: nul('PMUX_TAB_ID=tab-other') },
+        341: { uid: 0, ppid: 340, start: '1450', cgroup: TAB_SCOPE },
+        342: { ppid: 341, start: '1451', environ: DENIED, cgroup: TAB_SCOPE },
+      })).toBe(0);
+    });
+
+    it.each([
+      ['sudo launched under this tab\'s marked shell', {
+        400: { uid: 0, ppid: 50, start: '1100', cgroup: TAB_SCOPE },
+        401: { ppid: 400, start: '1101', environ: DENIED, cgroup: TAB_SCOPE },
+      }, SELF_USER_MGR, 1],
+      ['orphaned sudo in user@1000.service tmux scope', {
+        402: { uid: 0, ppid: 1, start: '1100', cgroup: TAB_SCOPE },
+        403: { ppid: 402, start: '1101', environ: DENIED, cgroup: TAB_SCOPE },
+      }, SELF_USER_MGR, 1],
+      ['orphaned root parent in the same login session scope as the side', {
+        404: { uid: 0, ppid: 1, start: '1100', cgroup: '0::/user.slice/user-1000.slice/session-42.scope' },
+        405: { ppid: 404, start: '1101', environ: DENIED, cgroup: '0::/user.slice/user-1000.slice/session-42.scope' },
+      }, '0::/user.slice/user-1000.slice/session-42.scope', 1],
+      ['process in the same /system.slice unit as the side', {
+        406: { uid: 0, ppid: 1, start: '1100', cgroup: '0::/system.slice/purplemux.service' },
+        407: { ppid: 406, start: '1101', environ: DENIED, cgroup: '0::/system.slice/purplemux.service' },
+      }, '0::/system.slice/purplemux.service', 1],
+      ['recycled other-user parent (startTime after child startTime)', {
+        408: { uid: 0, ppid: 1, start: '1500', cgroup: '0::/system.slice/smbd.service' },
+        409: { ppid: 408, start: '1101', environ: DENIED, cgroup: '0::/system.slice/smbd.service' },
+      }, SELF_USER_MGR, 1],
+      ['other-user parent whose stat cannot be read', {
+        410: { uid: 0, stat: DENIED, cgroup: '0::/system.slice/smbd.service' },
+        411: { ppid: 410, start: '1101', environ: DENIED, cgroup: '0::/system.slice/smbd.service' },
+      }, SELF_USER_MGR, 1],
+      ['other-user parent whose cgroup is v1 only', {
+        412: { uid: 0, ppid: 1, start: '1100', cgroup: '1:name=systemd:/system.slice/smbd.service' },
+        413: { ppid: 412, start: '1101', environ: DENIED },
+      }, SELF_USER_MGR, 1],
+      ['other-user parent whose pid is reused during lazy lookup', {
+        414: { uid: 0, ppid: 1, starts: ['1100', '1600'], cgroup: '0::/system.slice/smbd.service' },
+        415: { ppid: 414, start: '1101', environ: DENIED },
+      }, SELF_USER_MGR, 1],
+    ] as Array<[string, Record<number, IFake>, string, number]>)('fails closed: %s counts', async (_name, extra, selfCgroup, unread) => {
+      expect(await unreadOf({ ...hostWithCgroup(selfCgroup), ...extra })).toBe(unread);
+    });
   });
 });
 
