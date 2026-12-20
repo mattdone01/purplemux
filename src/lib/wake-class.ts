@@ -9,7 +9,7 @@ import type { TWakeClass } from '@/types/tab-events';
 
 /** Kinds that are not watchdog nudges or inbox notices. */
 export type TWakeOtherKind = 'tab-send' | 'flag' | 'alarm' | 'red-main' | 'rotate' | 'standing-order' | 'curator-candidate'
-  | 'note-acked' | 'note-pointer-spent' | 'held-input';
+  | 'note-acked' | 'note-pointer-spent' | 'held-input' | 'subagent-stalled';
 export type TWakeKind = TOrchestrationNudgeKind | TInboxKind | TWakeOtherKind;
 
 export interface IWakeDetail {
@@ -170,6 +170,9 @@ export const WAKE_CLASS_TABLE: Readonly<Record<TWakeKind, TRule>> = {
   'note-pointer-spent': 'urgent',
   // A seat held at a dialog or by its composer past T1, or past T2 to the Scrum Master (held-input-watch.ts).
   'held-input': 'urgent',
+  // One-shot alert for a silent Claude subagent or workflow step (subagent-stall-watch.ts): digest-batched so it
+  // obeys the coordinator window and rides on any pending digest with zero extra context reloads.
+  'subagent-stalled': 'digest',
 };
 
 /** The kind's class; a kind the table does not hold is urgent. */

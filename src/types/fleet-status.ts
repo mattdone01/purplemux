@@ -143,4 +143,15 @@ export interface IFleetTabFacts {
   restartedAt?: number | null;
   /** A remote tab's in-memory resume record (ADR-0052); absent for a local tab. */
   remoteResume?: import('@/lib/remote-resume-record').IRemoteResumeRecord | null;
+  /** Currently stalled open Claude subagents/workflow steps on this tab (zero-token read model). */
+  stalledSubagents?: ReadonlyArray<IFleetStalledSubagent>;
+}
+
+export interface IFleetStalledSubagent {
+  agentId: string;
+  label: string | null;
+  workflowName: string | null;
+  silentMs: number;
+  reason: 'tool-call' | 'awaiting-api';
+  toolName: string | null;
 }

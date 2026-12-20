@@ -1480,6 +1480,11 @@ Keys in use:
   watchdog.wait-backstop-hours
                Hours (0, 168], decimals allowed, a tab may wait on a live registered job or armed
                watch before its one "has been WAITING" nudge. Unset or invalid means 4.
+  watchdog.subagent-stall-minutes
+               Minutes (0, 1440], decimals allowed, an open Claude subagent or local workflow step
+               may stay silent mid-turn (pending foreground tool call or awaiting API) before ONE
+               digest-batched "subagent stalled" alert is queued to its parent tab. Set 0 or off to
+               disable; unset or invalid means 15.
   turn-end.source
                row (unset) or classifier. With row, a worker's \`purplemux done\` row decides its turn end with
                the end line by one order: the higher rank wins (NEEDS-DECISION > BLOCKED > the rest), the row on a
