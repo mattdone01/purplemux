@@ -1,5 +1,6 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
 import { AGENT_UNREAD, checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
+import { isCollapsedPaneCapture } from '@/lib/terminal-size';
 import { HELD_SCREEN_REASONS, promptTextOf } from '@/lib/composer-hold-alarm';
 import { heldWhatOf, type IHeldSeat, type THeldReading } from '@/lib/held-input-watch';
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
@@ -81,6 +82,8 @@ export interface IInboxDispatcherDeps {
   /** Halted by a usage limit: never typed into — typing cancels the provider's auto-continue (story 26). */
   halted: (tabId: string) => boolean;
   capture: (sessionName: string) => Promise<string | null>;
+  /** Permanently restores a detached tmux window crushed below usable height so the next tick reads the real screen. */
+  healCollapsedPane?: (sessionName: string) => Promise<boolean>;
   withDispatchLock: <T>(workspaceId: string, tab: ITab, work: (checkPolicy: TAgentDispatchPolicyCheck) => Promise<T>) => Promise<T>;
   deliver: (sessionName: string, line: string) => Promise<void>;
   /** The pasted line still sits in the composer (the Enter was swallowed). */
@@ -125,6 +128,8 @@ type TAttempt = (
 
 /** A coordinator's window takes the next turn of the digest this long after the digest went first. */
 const DIGEST_FIRST_RETRY_MS = 10_000;
+/** Time for a detached TUI to process SIGWINCH and redraw after a collapsed pane is healed back to 24 rows. */
+const COLLAPSED_PANE_HEAL_RETRY_MS = 2_000;
 
 const STATE_REFUSAL = 'composer-not-ready:';
 /** A native permission prompt (or AskUserQuestion) held the tab: its own refusal, read from the tab's status. */
@@ -356,7 +361,12 @@ export class InboxDispatcher {
         if (refusal) return { outcome: 'refused', reason: refusal, ...(await this.heldPrompt(refusal, current, null)) };
         const captured = await this.deps.capture(current.sessionName).catch(() => null);
         const screen = readComposerScreen(current.panelType, captured);
-        if (!screen.ok) return { outcome: 'refused', reason: screen.reason, ...(await this.heldPrompt(screen.reason, current, captured)) };
+        if (!screen.ok) {
+          if (isCollapsedPaneCapture(captured) && await this.deps.healCollapsedPane?.(current.sessionName).catch(() => false)) {
+            return { outcome: 'deferred', until: this.deps.now() + COLLAPSED_PANE_HEAL_RETRY_MS, reason: 'collapsed-pane-healed' };
+          }
+          return { outcome: 'refused', reason: screen.reason, ...(await this.heldPrompt(screen.reason, current, captured)) };
+        }
         const listed = await this.allowRefusal(item, message);
         if (listed) {
           // The sender's last answer was `queued`: it hears the refusal once. A sender that named no tab has none to tell.
@@ -441,7 +451,12 @@ export class InboxDispatcher {
             waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
             capture,
           });
-        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...(await this.heldPrompt(readiness.reason, current, captured)) };
+        if (!readiness.ok) {
+          if (isCollapsedPaneCapture(captured) && await this.deps.healCollapsedPane?.(current.sessionName).catch(() => false)) {
+            return { outcome: 'deferred', until: this.deps.now() + COLLAPSED_PANE_HEAL_RETRY_MS, reason: 'collapsed-pane-healed' };
+          }
+          return { outcome: 'refused', reason: readiness.reason, ...(await this.heldPrompt(readiness.reason, current, captured)) };
+        }
         // F6 change 3: a coordinator's window, after readiness and before the still-queued check and the preflight, so
         // a deferral claims nothing (a mission row, a note lock) and spends no refusal budget (design ruling, change 2).
         const window = await this.governingWindow(item);
@@ -616,7 +631,7 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
   const { defaultAllowGateDeps, gateSend, senderOfCaller } = await import('@/lib/tab-allowlist');
-  const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { capturePaneContent, hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
+  const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { capturePaneContent, hasSession, healCollapsedDetachedPane, isContentPendingInComposer, pressEnter }, { getStatusManager }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
     import('@/lib/tmux'),
     import('@/lib/status-manager'),
@@ -650,6 +665,7 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     // The pane as it stands, as `tab send` reads it: a resize makes a TUI with a long history redraw, and a capture
     // taken mid-redraw shows no composer, so the tab would read as holding text on every look.
     capture: (sessionName) => capturePaneContent(sessionName, { escapes: true }),
+    healCollapsedPane: healCollapsedDetachedPane,
     withDispatchLock: (workspaceId, tab, work) => withAgentDispatchLock(workspaceId, tab, work),
     deliver: deliverPrompt,
     isPending: isContentPendingInComposer,

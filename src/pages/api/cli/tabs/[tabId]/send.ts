@@ -7,8 +7,9 @@ import {
   resolveSendWaitMs,
   resolveTabCliState,
 } from '@/lib/tab-send';
-import { capturePaneContent, hasSessionOrUnreachable, isContentPendingInComposer, isPaneShowingPendingLine, pressEnter } from '@/lib/tmux';
+import { capturePaneContent, hasSessionOrUnreachable, healCollapsedDetachedPane, isContentPendingInComposer, isPaneShowingPendingLine, pressEnter } from '@/lib/tmux';
 import { composerHoldsTypedText, readComposerScreen } from '@/lib/composer-readiness';
+import { isCollapsedPaneCapture } from '@/lib/terminal-size';
 import { confirmSubmission, type ISubmitConfirmRequest, type TScreenRead, type TSubmitResult } from '@/lib/send-confirmation';
 import { deliverPrompt } from '@/lib/agent-prompt-delivery';
 import { remoteTimeoutMs } from '@/lib/remote-timeouts';
@@ -219,8 +220,22 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
         };
       },
       hasSession: hasSessionOrUnreachable,
-      readScreen: async (target) => readComposerScreen(target.panelType, await capturePaneContent(target.sessionName, { escapes: true })),
-      readTypedText: async (target) => composerHoldsTypedText(target.panelType, await capturePaneContent(target.sessionName, { escapes: true })),
+      readScreen: async (target) => {
+        const captured = await capturePaneContent(target.sessionName, { escapes: true });
+        const screen = readComposerScreen(target.panelType, captured);
+        if (!screen.ok && isCollapsedPaneCapture(captured) && await healCollapsedDetachedPane(target.sessionName)) {
+          return { ok: false, reason: 'composer-unreadable' };
+        }
+        return screen;
+      },
+      readTypedText: async (target) => {
+        const captured = await capturePaneContent(target.sessionName, { escapes: true });
+        const holds = composerHoldsTypedText(target.panelType, captured);
+        if (holds && isCollapsedPaneCapture(captured)) {
+          await healCollapsedDetachedPane(target.sessionName);
+        }
+        return holds;
+      },
       remoteTimeoutMs,
     },
     // `composer-ready`, not `live-session`: this is the unattended dispatch
