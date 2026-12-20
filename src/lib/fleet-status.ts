@@ -183,6 +183,16 @@ const flagsOf = (
     }
   }
   const reasons: string[] = [];
+  // Stalled subagent(s) or workflow step(s) on a live tab raise a red STALL? flag even when the parent tab itself is busy.
+  if (facts.stalledSubagents && facts.stalledSubagents.length > 0 && !flags.some((f) => f.flag === 'stall')) {
+    const first = facts.stalledSubagents[0];
+    const who = first.workflowName
+      ? `workflow "${first.workflowName}"${first.label ? ` (${first.label})` : ''}`
+      : first.label ? `"${first.label}" (${first.agentId})` : first.agentId;
+    const where = first.reason === 'tool-call' ? `in ${first.toolName ?? 'tool'}` : 'awaiting API';
+    const extra = facts.stalledSubagents.length > 1 ? ` (+${facts.stalledSubagents.length - 1} more)` : '';
+    flags.push({ flag: 'stall', reason: `subagent ${who} silent ${formatDuration(first.silentMs)} ${where}${extra}` });
+  }
   // A tab still stopped on its question has had no reply: the next prompt would have moved it on.
   const question = state === 'ended' && lastLine ? QUESTION_LINE.exec(lastLine.text)?.[1] : undefined;
   if (question && inState !== null && inState >= t.unansweredMinutes * MINUTE_MS) {

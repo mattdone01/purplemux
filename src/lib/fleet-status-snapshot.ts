@@ -6,7 +6,7 @@ import { readTabCap, wipOf } from '@/lib/tab-cap';
 import { jobHoldsWork } from '@/lib/background-job-state';
 import type { IMissionOpenItemOpener } from '@/lib/mission-control-store';
 import type {
-  IFleetTabFacts, IFleetThresholds, IFleetUnattributed, IFleetView, IFleetWip, TComposerReading,
+  IFleetStalledSubagent, IFleetTabFacts, IFleetThresholds, IFleetUnattributed, IFleetView, IFleetWip, TComposerReading,
 } from '@/types/fleet-status';
 import type { ILease } from '@/types/lease';
 import type { IPoolHostPath, IPoolWouldRefuseView } from '@/types/pool';
@@ -32,7 +32,12 @@ export interface IFleetDeps {
   /** The agent tabs of a workspace's layout; null when the layout cannot be read. */
   agentTabs: (workspaceId: string) => Promise<ITab[] | null>;
   statuses: () => Record<string, IClientTabStatusEntry>;
-  serverFacts: (tabId: string) => { jsonlPath: string | null; stallReportedAt: number | null; inactiveSince: number | null } | null;
+  serverFacts: (tabId: string) => {
+    jsonlPath: string | null;
+    stallReportedAt: number | null;
+    inactiveSince: number | null;
+    stalledSubagents?: readonly IFleetStalledSubagent[];
+  } | null;
   watches: () => Promise<Array<{ workspaceId: string; tabId: string; kind: string; target: string }>>;
   liveJobs: (tabId: string) => Promise<Array<{ pid: number; label?: string }>>;
   leases: () => Promise<ILease[]>;
@@ -201,6 +206,7 @@ export const buildFleetView = async (deps: IFleetDeps, now = Date.now()): Promis
           : null,
         restartedAt: tab.lastRestartAt ?? null,
         ...(tab.host ? { remoteResume: remoteResumeRecordOf(tab.id) } : {}),
+        ...(server?.stalledSubagents?.length ? { stalledSubagents: server.stalledSubagents } : {}),
       });
     }));
   }));

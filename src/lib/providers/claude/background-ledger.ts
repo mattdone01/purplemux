@@ -3,6 +3,7 @@ import {
   agentDirEntries, agentStat, claudeSubagentSource, REMOTE_TRANSCRIPTS_DIR, transcriptReadRule, transcriptSource,
 } from '@/lib/path-validation';
 import { PathConfinementError } from '@/lib/confine';
+import { INTERRUPT_PREFIX, summarizeToolCall } from '@/lib/session-parser';
 import { isAbsentRead, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
@@ -55,6 +56,34 @@ export interface IBackgroundTask {
   /** Monitors end on their own at `startedAt + timeoutMs`. */
   expiresAt: number | null;
   outputFile: string | null;
+  /** Short human-readable label (`description` for async agents, `workflowName`/`summary` for local workflows). */
+  description?: string | null;
+  /** Subagent transcript directory for `local_workflow` runs (`.../subagents/workflows/<runId>`). */
+  transcriptDir?: string | null;
+  /** Subagent that spawned this child task (parsed from a `subagent` transcript); absent for main-turn tasks. */
+  ownerAgentId?: string | null;
+}
+
+export type TSubagentStallReason = 'tool-call' | 'awaiting-api';
+
+export interface IStalledSubagent {
+  /** Top-level task id (`agentId` for direct subagents; workflow `taskId` for workflow children). */
+  taskId: string;
+  /** The stalled subagent's own id. */
+  agentId: string;
+  /** Human-readable description or workflow step label, if known. */
+  label: string | null;
+  /** Workflow name when this subagent belongs to a `local_workflow` run. */
+  workflowName: string | null;
+  /** Stable identifier of the stalled step (`tool_use.id` or entry uuid/timestamp) for 1-shot dedupe. */
+  anchorKey: string;
+  /** Timestamp of the last transcript step (ms). */
+  lastActivityAt: number;
+  /** Silence duration at inspection time (ms). */
+  silentMs: number;
+  reason: TSubagentStallReason;
+  toolName: string | null;
+  toolSummary: string | null;
 }
 
 export interface IBackgroundLedger {
@@ -69,6 +98,8 @@ export interface IBackgroundLedger {
   endedAt: Map<string, number>;
   /** Ids this file started as async agents (launch or resume); only these can be woken. */
   asyncAgents: Set<string>;
+  /** Last known human-readable description per task id (preserved across completed → resumed/woken cycles). */
+  descriptions: Map<string, string>;
   /** Newest harness delivery into a subagent file, by that file's agent id: the agent runs again from then. */
   wokenAt: Map<string, number>;
 }
@@ -96,14 +127,17 @@ export const createBackgroundLedger = (): IBackgroundLedger => ({
   lastEventAt: new Map(),
   endedAt: new Map(),
   asyncAgents: new Set(),
+  descriptions: new Map(),
   wokenAt: new Map(),
 });
 
 type TEntry = Record<string, unknown> & {
   type?: string;
+  subtype?: string;
+  uuid?: string;
   isSidechain?: boolean;
   timestamp?: string;
-  message?: { content?: unknown };
+  message?: { content?: unknown; stop_reason?: unknown };
   toolUseResult?: unknown;
   operation?: string;
   content?: unknown;
@@ -163,25 +197,45 @@ const notificationTextOf = (entry: TEntry): string | null => {
   return text.trimStart().startsWith('<task-notification>') ? text : null;
 };
 
-const startOf = (entry: TEntry): IBackgroundTask | null => {
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() ? value.trim() : null;
+
+const startOf = (entry: TEntry, source: TLedgerSource): IBackgroundTask | null => {
   const result = entry.toolUseResult;
   if (typeof result !== 'object' || result === null) return null;
   const r = result as Record<string, unknown>;
   const startedAt = timestampOf(entry);
+  const ownerAgentId = source === 'subagent' ? nonEmptyString(entry.agentId) : null;
+  const owner = ownerAgentId ? { ownerAgentId } : {};
   if (typeof r.backgroundTaskId === 'string' && r.backgroundTaskId) {
     const outputFile = toolResultText(entry).match(OUTPUT_FILE_PATTERN)?.[1] ?? null;
-    return { id: r.backgroundTaskId, kind: 'shell', startedAt, expiresAt: null, outputFile };
+    return { id: r.backgroundTaskId, kind: 'shell', startedAt, expiresAt: null, outputFile, ...owner };
   }
   if (r.isAsync === true && typeof r.agentId === 'string' && r.agentId) {
     const outputFile = typeof r.outputFile === 'string' ? r.outputFile : null;
-    return { id: r.agentId, kind: 'agent', startedAt, expiresAt: null, outputFile };
+    const description = nonEmptyString(r.description);
+    return { id: r.agentId, kind: 'agent', startedAt, expiresAt: null, outputFile, ...(description ? { description } : {}), ...owner };
   }
   if (typeof r.taskId === 'string' && r.taskId && typeof r.timeoutMs === 'number') {
     const expiresAt = startedAt !== null ? startedAt + r.timeoutMs : null;
-    return { id: r.taskId, kind: 'monitor', startedAt, expiresAt, outputFile: null };
+    return { id: r.taskId, kind: 'monitor', startedAt, expiresAt, outputFile: null, ...owner };
+  }
+  if (r.taskType === 'local_workflow' && typeof r.taskId === 'string' && r.taskId) {
+    const description = nonEmptyString(r.workflowName) ?? nonEmptyString(r.summary);
+    const transcriptDir = nonEmptyString(r.transcriptDir);
+    return {
+      id: r.taskId,
+      kind: 'agent',
+      startedAt,
+      expiresAt: null,
+      outputFile: null,
+      ...(description ? { description } : {}),
+      ...(transcriptDir ? { transcriptDir } : {}),
+      ...owner,
+    };
   }
   if (typeof r.resumedAgentId === 'string' && r.resumedAgentId) {
-    return { id: r.resumedAgentId, kind: 'agent', startedAt, expiresAt: null, outputFile: null };
+    return { id: r.resumedAgentId, kind: 'agent', startedAt, expiresAt: null, outputFile: null, ...owner };
   }
   return null;
 };
@@ -214,8 +268,19 @@ export const applyBackgroundLine = (ledger: IBackgroundLedger, line: string, sou
   if (entry.isSidechain && source === 'main') return;
 
   if (entry.type === 'user') {
-    const started = startOf(entry);
-    if (started) ledger.open.set(started.id, { ...started, outputFile: started.outputFile ?? ledger.open.get(started.id)?.outputFile ?? null });
+    const started = startOf(entry, source);
+    if (started) {
+      if (started.description) ledger.descriptions.set(started.id, started.description);
+      const prior = ledger.open.get(started.id);
+      const description = started.description ?? prior?.description ?? ledger.descriptions.get(started.id) ?? null;
+      ledger.open.set(started.id, {
+        ...started,
+        outputFile: started.outputFile ?? prior?.outputFile ?? null,
+        ...(description ? { description } : {}),
+        ...(started.transcriptDir ?? prior?.transcriptDir ? { transcriptDir: started.transcriptDir ?? prior?.transcriptDir } : {}),
+        ...(started.ownerAgentId ?? prior?.ownerAgentId ? { ownerAgentId: started.ownerAgentId ?? prior?.ownerAgentId } : {}),
+      });
+    }
     if (started?.kind === 'agent') ledger.asyncAgents.add(started.id);
     const stopped = stoppedTaskOf(entry);
     if (stopped) end(ledger, stopped, timestampOf(entry));
@@ -464,20 +529,31 @@ export const mergeLedgers = (ledgers: IBackgroundLedger[]): IBackgroundLedger =>
   for (const ledger of ledgers) {
     for (const [id, at] of ledger.endedAt) maxInto(merged.endedAt, id, at);
     for (const id of ledger.asyncAgents) merged.asyncAgents.add(id);
+    for (const [id, desc] of ledger.descriptions) merged.descriptions.set(id, desc);
     for (const [id, at] of ledger.wokenAt) maxInto(merged.wokenAt, id, at);
   }
   const candidates: IBackgroundTask[] = ledgers.flatMap((ledger) => [...ledger.open.values()]);
   for (const [id, at] of merged.wokenAt) {
-    if (merged.asyncAgents.has(id)) candidates.push({ id, kind: 'agent', startedAt: at, expiresAt: null, outputFile: null });
+    if (merged.asyncAgents.has(id)) {
+      const description = merged.descriptions.get(id);
+      candidates.push({ id, kind: 'agent', startedAt: at, expiresAt: null, outputFile: null, ...(description ? { description } : {}) });
+    }
   }
   for (const task of candidates) {
     if (closes(task, merged.endedAt.get(task.id))) continue;
     const known = merged.open.get(task.id);
+    const description = task.description ?? known?.description ?? merged.descriptions.get(task.id);
+    const mergedMeta = {
+      outputFile: task.outputFile ?? known?.outputFile ?? null,
+      ...(description ? { description } : {}),
+      ...(task.transcriptDir ?? known?.transcriptDir ? { transcriptDir: task.transcriptDir ?? known?.transcriptDir } : {}),
+      ...(task.ownerAgentId ?? known?.ownerAgentId ? { ownerAgentId: task.ownerAgentId ?? known?.ownerAgentId } : {}),
+    };
     if (known && (known.startedAt ?? Number.NEGATIVE_INFINITY) >= (task.startedAt ?? Number.NEGATIVE_INFINITY)) {
-      if (!known.outputFile && task.outputFile) merged.open.set(task.id, { ...known, outputFile: task.outputFile });
+      merged.open.set(task.id, { ...known, ...mergedMeta });
       continue;
     }
-    merged.open.set(task.id, { ...task, outputFile: task.outputFile ?? known?.outputFile ?? null });
+    merged.open.set(task.id, { ...task, ...mergedMeta });
   }
   for (const ledger of ledgers) {
     for (const [id, at] of ledger.lastEventAt) {
@@ -523,11 +599,292 @@ const mtimeOf = async (file: string): Promise<number | null> => {
   }
 };
 
+const SUBAGENT_TAIL_BYTES = 16_384;
+const SUBAGENT_EXTENDED_TAIL_BYTES = 131_072;
+const WORKFLOW_JOURNAL_MAX_BYTES = 262_144;
+const DEFAULT_SHELL_BACKSTOP_MS = 90 * 60 * 1000;
+const TOOL_SUMMARY_MAX_CHARS = 100;
+
+const isSafeChildDir = (parentDir: string, childDir: string): boolean => {
+  const parent = path.resolve(parentDir);
+  const child = path.resolve(childDir);
+  return child.startsWith(parent + path.sep);
+};
+
+const clipClean = (text: string, maxChars = TOOL_SUMMARY_MAX_CHARS): string => {
+  const clean = text.replace(/[\p{C}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const points = [...clean];
+  return points.length > maxChars ? `${points.slice(0, maxChars - 1).join('')}…` : clean;
+};
+
+const summarizeStalledTool = (block: { name?: unknown; input?: unknown }): { toolName: string; toolSummary: string | null } => {
+  const toolName = typeof block.name === 'string' && block.name ? block.name : 'Tool';
+  const input = (typeof block.input === 'object' && block.input !== null ? block.input : {}) as Record<string, unknown>;
+  const desc = nonEmptyString(input.description);
+  if (desc) return { toolName, toolSummary: clipClean(desc) };
+  const summary = summarizeToolCall(toolName, input);
+  return { toolName, toolSummary: summary ? clipClean(summary) : null };
+};
+
+export interface ISubagentTailStall {
+  reason: TSubagentStallReason;
+  anchorKey: string;
+  lastActivityAt: number;
+  toolName: string | null;
+  toolSummary: string | null;
+}
+
+/**
+ * Classify a silent subagent transcript's tail:
+ * - `end_turn` / `stop_sequence` / `max_tokens` / `refusal` / turn-end system entry / user interrupt → null (cleanly idle, NOT stalled).
+ * - `assistant` with `stop_reason === 'tool_use'` and no following `tool_result` → `tool-call` stall (keyed by `tool_use.id`).
+ * - `user` (e.g. `tool_result` or prompt) or partial `assistant` with no `stop_reason` → `awaiting-api` stall.
+ * Returns null if the newest meaningful entry is younger than `thresholdMs` or no meaningful entry was parsed.
+ */
+export const classifySubagentTail = (
+  lines: readonly string[],
+  now: number,
+  fallbackTs: number,
+  thresholdMs: number,
+): ISubagentTailStall | null => {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let entry: TEntry;
+    try {
+      entry = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    if (typeof entry !== 'object' || entry === null) continue;
+
+    if (entry.type === 'system' && (entry.subtype === 'stop_hook_summary' || entry.subtype === 'turn_duration')) {
+      return null;
+    }
+
+    if (entry.type === 'assistant') {
+      const stopReason = typeof entry.message?.stop_reason === 'string' ? entry.message.stop_reason : null;
+      const entryTs = timestampOf(entry) ?? fallbackTs;
+      if (stopReason === 'tool_use') {
+        if (now - entryTs < thresholdMs) return null;
+        const content = Array.isArray(entry.message?.content)
+          ? (entry.message!.content as Array<{ type?: unknown; id?: unknown; name?: unknown; input?: unknown }>)
+          : [];
+        for (let j = content.length - 1; j >= 0; j--) {
+          if (content[j]?.type === 'tool_use') {
+            const { toolName, toolSummary } = summarizeStalledTool(content[j]);
+            const anchorKey = nonEmptyString(content[j].id) ?? nonEmptyString(entry.uuid) ?? `tool:${entryTs}`;
+            return { reason: 'tool-call', anchorKey, lastActivityAt: entryTs, toolName, toolSummary };
+          }
+        }
+        return {
+          reason: 'tool-call',
+          anchorKey: nonEmptyString(entry.uuid) ?? `tool:${entryTs}`,
+          lastActivityAt: entryTs,
+          toolName: null,
+          toolSummary: null,
+        };
+      }
+      if (stopReason) return null;
+      if (now - entryTs < thresholdMs) return null;
+      return {
+        reason: 'awaiting-api',
+        anchorKey: nonEmptyString(entry.uuid) ?? `stream:${entryTs}`,
+        lastActivityAt: entryTs,
+        toolName: null,
+        toolSummary: null,
+      };
+    }
+
+    if (entry.type === 'user') {
+      const content = entry.message?.content;
+      if (
+        Array.isArray(content)
+        && content.length === 1
+        && typeof (content[0] as { text?: unknown })?.text === 'string'
+        && ((content[0] as { text: string }).text).startsWith(INTERRUPT_PREFIX)
+      ) {
+        return null;
+      }
+      const entryTs = timestampOf(entry) ?? fallbackTs;
+      if (now - entryTs < thresholdMs) return null;
+      return {
+        reason: 'awaiting-api',
+        anchorKey: nonEmptyString(entry.uuid) ?? `user:${entryTs}`,
+        lastActivityAt: entryTs,
+        toolName: null,
+        toolSummary: null,
+      };
+    }
+  }
+  return null;
+};
+
+const readTailLines = async (source: ITranscriptSource, maxBytes: number): Promise<{ lines: string[]; size: number; mtimeMs: number }> => {
+  const stat = await source.tail(0, 0);
+  if (stat.size === 0) return { lines: [], size: 0, mtimeMs: stat.mtimeMs };
+  const readSize = Math.min(stat.size, maxBytes);
+  const { data } = await source.tail(stat.size - readSize, readSize);
+  return {
+    lines: data.toString('utf-8').split('\n').filter((line) => line.trim()),
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+  };
+};
+
+interface IWorkflowActiveAgent {
+  agentId: string;
+  label: string | null;
+}
+
+/** Parse a local workflow's `journal.jsonl` for subagents that started and have no `result` yet. */
+export const activeWorkflowAgents = (journalLines: readonly string[]): IWorkflowActiveAgent[] => {
+  const active = new Map<string, IWorkflowActiveAgent>();
+  for (const line of journalLines) {
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof entry !== 'object' || entry === null) continue;
+    const agentId = nonEmptyString(entry.agentId);
+    if (!agentId) continue;
+    if (entry.type === 'started') {
+      const label = nonEmptyString(entry.label) ?? nonEmptyString(entry.phase);
+      active.set(agentId, { agentId, label });
+    } else if (entry.type === 'result' || entry.type === 'failed' || entry.type === 'cancelled') {
+      active.delete(agentId);
+    }
+  }
+  return [...active.values()];
+};
+
+export interface IInspectStalledSubagentsOptions {
+  since?: number | null;
+  thresholdMs: number;
+  shellBackstopMs?: number;
+}
+
+/**
+ * Inspect a Claude session's open async subagents (and open `local_workflow` child agents) for stalls.
+ * Designed for minimal I/O and zero false positives:
+ * - Zero file reads for healthy/active subagents (`agentStat` mtime fast-path).
+ * - Skips subagents waiting on their own live child Monitor or background shell (below `shellBackstopMs`).
+ * - Tail-confirms silent files so cleanly idle `end_turn` subagents waiting on `SendMessage` are never flagged.
+ */
+export const inspectStalledSubagents = async (
+  jsonlPath: string,
+  ledger: IBackgroundLedger,
+  now: number,
+  options: IInspectStalledSubagentsOptions,
+): Promise<IStalledSubagent[]> => {
+  const { since, thresholdMs, shellBackstopMs = DEFAULT_SHELL_BACKSTOP_MS } = options;
+  if (!(thresholdMs > 0)) return [];
+
+  const rule = transcriptReadRule(jsonlPath);
+  if (rule === null || rule.root === REMOTE_TRANSCRIPTS_DIR) return [];
+
+  const open = openBackgroundTasks(ledger, now, since);
+  const openAgents = open.filter((task) => task.kind === 'agent');
+  if (openAgents.length === 0) return [];
+
+  // Identify subagents that own a live child Monitor, nested subagent, or bounded background shell.
+  const waitingOwners = new Set<string>();
+  for (const task of open) {
+    if (!task.ownerAgentId) continue;
+    if (task.kind === 'monitor' || task.kind === 'agent') {
+      waitingOwners.add(task.ownerAgentId);
+      continue;
+    }
+    if (task.kind === 'shell') {
+      const outMtime = task.outputFile ? await mtimeOf(task.outputFile) : null;
+      const shellActivity = Math.max(outMtime ?? -Infinity, task.startedAt ?? -Infinity);
+      if (Number.isFinite(shellActivity) && now - shellActivity < shellBackstopMs) {
+        waitingOwners.add(task.ownerAgentId);
+      }
+    }
+  }
+
+  const subDir = subagentsDirOf(jsonlPath);
+  const candidates: Array<{
+    taskId: string;
+    agentId: string;
+    label: string | null;
+    workflowName: string | null;
+    file: string;
+  }> = [];
+
+  for (const task of openAgents) {
+    if (task.startedAt !== null && now - task.startedAt < thresholdMs) continue;
+    if (task.transcriptDir) {
+      if (!isSafeChildDir(subDir, task.transcriptDir)) continue;
+      const journalPath = path.join(task.transcriptDir, 'journal.jsonl');
+      try {
+        const journal = await readTailLines(claudeSubagentSource(journalPath), WORKFLOW_JOURNAL_MAX_BYTES);
+        for (const child of activeWorkflowAgents(journal.lines)) {
+          if (waitingOwners.has(child.agentId)) continue;
+          candidates.push({
+            taskId: task.id,
+            agentId: child.agentId,
+            label: child.label,
+            workflowName: task.description ?? null,
+            file: path.join(task.transcriptDir, `agent-${child.agentId}.jsonl`),
+          });
+        }
+      } catch {
+        continue;
+      }
+      continue;
+    }
+    if (waitingOwners.has(task.id)) continue;
+    candidates.push({
+      taskId: task.id,
+      agentId: task.id,
+      label: task.description ?? null,
+      workflowName: null,
+      file: path.join(subDir, `agent-${task.id}.jsonl`),
+    });
+  }
+
+  const stalled: IStalledSubagent[] = [];
+  for (const candidate of candidates) {
+    const stat = await agentStat(candidate.file).catch(() => null);
+    if (stat === null || now - stat.mtimeMs < thresholdMs) continue;
+    let tail: ISubagentTailStall | null = null;
+    try {
+      const source = claudeSubagentSource(candidate.file);
+      const first = await readTailLines(source, SUBAGENT_TAIL_BYTES);
+      if (now - first.mtimeMs < thresholdMs) continue;
+      tail = classifySubagentTail(first.lines, now, first.mtimeMs, thresholdMs);
+      if (tail === null && first.size > SUBAGENT_TAIL_BYTES) {
+        const extended = await readTailLines(source, SUBAGENT_EXTENDED_TAIL_BYTES);
+        tail = classifySubagentTail(extended.lines, now, extended.mtimeMs, thresholdMs);
+      }
+    } catch {
+      continue;
+    }
+    if (!tail) continue;
+    stalled.push({
+      taskId: candidate.taskId,
+      agentId: candidate.agentId,
+      label: candidate.label,
+      workflowName: candidate.workflowName,
+      anchorKey: tail.anchorKey,
+      lastActivityAt: tail.lastActivityAt,
+      silentMs: Math.max(0, now - tail.lastActivityAt),
+      reason: tail.reason,
+      toolName: tail.toolName,
+      toolSummary: tail.toolSummary,
+    });
+  }
+  return stalled;
+};
+
 /**
  * Newest sign of life of a transcript's background work: the transcript
  * itself, each open task's output file (an async agent's output file links to
- * its subagent transcript), each subagent transcript, and each Monitor event.
- * The main transcript alone misses all of these (L19, L25).
+ * its subagent transcript), each subagent transcript, workflow transcript
+ * directories, and each Monitor event. The main transcript alone misses all of
+ * these (L19, L25).
  */
 export const latestBackgroundActivityAt = async (
   jsonlPath: string,
@@ -537,11 +894,18 @@ export const latestBackgroundActivityAt = async (
 ): Promise<number | null> => {
   const candidates: Array<number | null> = [await mtimeOf(jsonlPath)];
   const open = openBackgroundTasks(ledger, now, since);
+  const subDir = subagentsDirOf(jsonlPath);
   const taskDirs = new Set<string>();
   for (const task of open) {
     if (task.outputFile) {
       candidates.push(await mtimeOf(task.outputFile));
       taskDirs.add(path.dirname(task.outputFile));
+    }
+    if (task.transcriptDir && isSafeChildDir(subDir, task.transcriptDir)) {
+      const entries = await agentDirEntries(task.transcriptDir).catch(() => []);
+      for (const entry of entries) {
+        if (entry.name.endsWith('.jsonl')) candidates.push(await mtimeOf(path.join(task.transcriptDir, entry.name)));
+      }
     }
     candidates.push(ledger.lastEventAt.get(task.id) ?? null);
   }

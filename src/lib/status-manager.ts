@@ -101,6 +101,18 @@ import {
   type IHeldTarget,
   type THeldReading,
 } from '@/lib/held-input-watch';
+import {
+  SUBAGENT_STALL_CONFIG_KEY,
+  SUBAGENT_STALL_DEFAULT_MS,
+  SUBAGENT_STALL_SCAN_MS,
+  SubagentStallWatch,
+  parseSubagentStallMinutes,
+} from '@/lib/subagent-stall-watch';
+import {
+  inspectStalledSubagents,
+  readBackgroundLedger,
+  type IStalledSubagent,
+} from '@/lib/providers/claude/background-ledger';
 import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtFrom, restartRefusalOutcome, type IContextLifecycleDeps, type TRestartOutcome } from '@/lib/context-lifecycle';
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
@@ -595,6 +607,11 @@ export class StatusManager {
   private heldInputPassRunning = false;
   /** The agent tabs of the first pass after the boot: only their holds are told as held across the restart. */
   private heldInputBootTabs: Set<string> | null = null;
+  /** Subagent stalls: one-shot per-episode tracker routed as digest (subagent-stall-watch.ts). */
+  private readonly subagentStall = new SubagentStallWatch();
+  /** When each live Claude tab was last scanned for stalled subagents; at most once per SUBAGENT_STALL_SCAN_MS. */
+  private readonly subagentStallScanAt = new Map<string, number>();
+  private subagentStallPassRunning = false;
   /**
    * Tab → the first idle screen the busy reconcile read, awaiting a second identical read one poll later
    * (PMUX-STUCK-BUSY r2): a working TUI redraws between reads, an idle prompt does not.
@@ -1554,6 +1571,8 @@ export class StatusManager {
       });
       // Prompt stalls: never awaited, so a slow pane read never holds the next poll.
       void this.heldInputPass(Date.now());
+      // Subagent stalls: stat-first scan at most once per SUBAGENT_STALL_SCAN_MS, one-shot digest alerts.
+      void this.subagentStallPass(Date.now());
     } catch (err) {
       if (!(err instanceof PollSuperseded)) throw err;
       log.info({ generation }, 'superseded poll stopped before its next write');
@@ -2175,6 +2194,100 @@ export class StatusManager {
     }
   }
 
+  /** Zero-token read of currently stalled subagents tracked for `tabId`. */
+  getStalledSubagents(tabId: string): readonly IStalledSubagent[] {
+    return this.subagentStall.stalledForTab(tabId);
+  }
+
+  /**
+   * Subagent stalls: checks live local Claude tabs at most once per `SUBAGENT_STALL_SCAN_MS` (2 min) for open async
+   * subagents or local workflow steps that went silent mid-turn past `watchdog.subagent-stall-minutes` (default 15,
+   * `0`/`off` disables). Reports each stalled `(agentId, anchorKey)` episode AT MOST ONCE via `class: 'digest'` so it
+   * never interrupts active turns or causes repeated context-reloading pings.
+   */
+  private async subagentStallPass(now: number): Promise<void> {
+    if (this.subagentStallPassRunning) return;
+    this.subagentStallPassRunning = true;
+    try {
+      let fleet: Awaited<ReturnType<typeof readFleetConfig>> | null = null;
+      try {
+        fleet = await readFleetConfig();
+      } catch {
+        fleet = null;
+      }
+      const rawThreshold = fleet ? valueOf(fleet, SUBAGENT_STALL_CONFIG_KEY)?.value : null;
+      const thresholdMs = parseSubagentStallMinutes(rawThreshold) ?? SUBAGENT_STALL_DEFAULT_MS;
+      if (thresholdMs === 0) {
+        this.subagentStall.clear();
+        return;
+      }
+
+      const live = new Set<string>();
+      const due: [string, ITabStatusEntry][] = [];
+      for (const [tabId, entry] of this.tabs) {
+        if (runtimeProviderId(entry.agentProviderId, entry.panelType) !== 'claude') continue;
+        live.add(tabId);
+        if (
+          this.isRetired(tabId)
+          || entry.cliState === 'inactive'
+          || !entry.jsonlPath
+          || entry.host
+          || this.isHaltedByUsageLimit(tabId)
+        ) {
+          continue;
+        }
+        const last = this.subagentStallScanAt.get(tabId);
+        if (last === undefined || now - last >= SUBAGENT_STALL_SCAN_MS) due.push([tabId, entry]);
+      }
+
+      for (const tabId of [...this.subagentStallScanAt.keys()]) {
+        if (!live.has(tabId)) this.subagentStallScanAt.delete(tabId);
+      }
+      this.subagentStall.forgetAllBut(live);
+
+      for (const [tabId, entry] of due) {
+        this.subagentStallScanAt.set(tabId, now);
+        const jsonlPath = entry.jsonlPath;
+        if (!jsonlPath) continue;
+        try {
+          const since = await this.agentProcessStartedAt(tabId, entry);
+          const ledger = await readBackgroundLedger(jsonlPath, since);
+          const stalled = await inspectStalledSubagents(jsonlPath, ledger, now, { since, thresholdMs });
+          const alert = this.subagentStall.observeTab(
+            { workspaceId: entry.workspaceId, tabId, tabName: entry.tabName || null },
+            stalled,
+          );
+          if (!alert) continue;
+          log.warn(
+            {
+              workspaceId: entry.workspaceId,
+              tabId,
+              count: alert.stalled.length,
+              agents: alert.stalled.map((s) => s.agentId),
+            },
+            'stalled subagent(s) detected; routing one-shot digest alert',
+          );
+          await this.tabEvents.route({
+            workspaceId: entry.workspaceId,
+            tabId,
+            kind: 'subagent-stalled',
+            text: alert.text,
+            class: classifyWake('subagent-stalled'),
+          });
+        } catch (err) {
+          log.debug(
+            { tabId, err: err instanceof Error ? err.message : String(err) },
+            'subagent stall scan skipped for tab',
+          );
+        }
+      }
+    } catch (err) {
+      log.warn(`subagent-stall pass failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      this.subagentStallPassRunning = false;
+    }
+  }
+
   /** Route one event to a tab by its class (ADR-0035): urgent typed now, digest held, log recorded. */
   routeTabEvent(event: ITabEventRoute): Promise<ITabEventRouteResult> {
     return this.tabEvents.route(event);
@@ -2712,13 +2825,19 @@ export class StatusManager {
   }
 
   /** The server-only facts the fleet status panel reads (ADR-0023): read only, no side effect. */
-  fleetFacts(tabId: string): { jsonlPath: string | null; stallReportedAt: number | null; inactiveSince: number | null } | null {
+  fleetFacts(tabId: string): {
+    jsonlPath: string | null;
+    stallReportedAt: number | null;
+    inactiveSince: number | null;
+    stalledSubagents: readonly IStalledSubagent[];
+  } | null {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
     return {
       jsonlPath: entry.jsonlPath ?? null,
       stallReportedAt: this.stuckNudgedTabs.get(tabId) ?? null,
       inactiveSince: entry.cliState === 'inactive' ? this.inactiveSince.get(tabId) ?? null : null,
+      stalledSubagents: this.subagentStall.stalledForTab(tabId),
     };
   }
 
