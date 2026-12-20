@@ -6,7 +6,10 @@ export const AGY_APP_DATA_DIR = path.join(GEMINI_DIR, 'antigravity-cli');
 export const AGY_GLOBAL_CONFIG_DIR = path.join(GEMINI_DIR, 'config');
 export const AGY_HOOKS_CONFIG_PATH = path.join(AGY_GLOBAL_CONFIG_DIR, 'hooks.json');
 
-export const AGY_AUTH_TOKEN_PATH = path.join(AGY_APP_DATA_DIR, 'antigravity-oauth-token');
+/** agy 1.6 writes the unified token; earlier releases wrote the legacy name. */
+export const AGY_UNIFIED_AUTH_TOKEN_PATH = path.join(AGY_APP_DATA_DIR, 'antigravity-oauth-token-unified');
+export const AGY_LEGACY_AUTH_TOKEN_PATH = path.join(AGY_APP_DATA_DIR, 'antigravity-oauth-token');
+export const AGY_AUTH_TOKEN_PATHS = [AGY_UNIFIED_AUTH_TOKEN_PATH, AGY_LEGACY_AUTH_TOKEN_PATH] as const;
 export const AGY_SUMMARIES_DB_PATH = path.join(AGY_APP_DATA_DIR, 'conversation_summaries.db');
 export const AGY_BRAIN_DIR = path.join(AGY_APP_DATA_DIR, 'brain');
 export const AGY_PRESENCE_DIR = path.join(AGY_APP_DATA_DIR, 'presence');

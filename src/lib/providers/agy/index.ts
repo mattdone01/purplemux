@@ -2,7 +2,7 @@ import { isValidAgyEffort } from '@/lib/agent-effort';
 import { isValidModelName } from '@/lib/claude-command-shared';
 import { getDangerouslySkipPermissions } from '@/lib/config-store';
 import { AGY_LOCAL_BIN_PATH, agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
-import { checkAgyLogin, runAgyPreflight } from '@/lib/providers/agy/preflight';
+import { agyNeedsFileTokenStorage, checkAgyLogin, runAgyPreflight } from '@/lib/providers/agy/preflight';
 import { loginFields } from '@/types/preflight';
 import { readAgyRuntimeSnapshot, readAgySessionHistoryStats } from '@/lib/providers/agy/runtime-snapshot';
 import { transcriptSource } from '@/lib/path-validation';
@@ -41,6 +41,8 @@ const writeField = (tab: ITab, field: TAgentField, value: string | null | undefi
   ensureAgentState(tab)[field] = value ?? null;
 };
 
+export const AGY_FILE_TOKEN_ENV = "SSH_CONNECTION='127.0.0.1 0 127.0.0.1 22'";
+
 const shellSingleQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 const agyBinary = async (): Promise<string> => {
@@ -57,6 +59,7 @@ export const composeAgyLaunchCommand = async (
   options: IAgyComposeOptions = {},
 ): Promise<string> => {
   const parts = [await agyBinary()];
+  if (await agyNeedsFileTokenStorage()) parts.unshift(AGY_FILE_TOKEN_ENV);
   if (await getDangerouslySkipPermissions()) parts.push('--dangerously-skip-permissions');
   if (options.model && isValidModelName(options.model)) {
     parts.push('--model', shellSingleQuote(options.model));
