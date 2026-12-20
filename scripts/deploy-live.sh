@@ -1042,8 +1042,9 @@ fi
 mount_check 1
 
 # Session names; "no server" is an empty list, any other failure is an error.
+# Byte order on both sides: comm walks its inputs in its own collation, and a mismatch with sort reports live sessions as missing.
 list_sessions() {
-  if "$TMUX_BIN" -L purple list-sessions -F '#{session_name}' 2>"$WORK/tmux.err" | sort -u >"$1"; then
+  if "$TMUX_BIN" -L purple list-sessions -F '#{session_name}' 2>"$WORK/tmux.err" | LC_ALL=C sort -u >"$1"; then
     return 0
   fi
   if grep -qiE 'no server running|error connecting' "$WORK/tmux.err"; then
@@ -1088,7 +1089,7 @@ health_gate() {
         || reason="GET /api/health: HTTP $code app=${app:-<none>}${side_code:+ code=$side_code}"
     fi
     if list_sessions "$WORK/sessions.after"; then
-      comm -23 "$WORK/sessions.before" "$WORK/sessions.after" >"$WORK/sessions.missing"
+      LC_ALL=C comm -23 "$WORK/sessions.before" "$WORK/sessions.after" >"$WORK/sessions.missing"
       missing="$(wc -l <"$WORK/sessions.missing")"
       S_SESSIONS="$((before - missing))/$before"
       if [[ -z "$reason" ]] && ((missing > 0)); then
