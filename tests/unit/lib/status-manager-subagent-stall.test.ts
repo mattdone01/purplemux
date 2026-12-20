@@ -8,6 +8,7 @@ import { SUBAGENT_STALL_SCAN_MS } from '@/lib/subagent-stall-watch';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import { memoryLedgerTables, memoryTabEvents } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 const T0 = Date.UTC(2026, 11, 20, 10, 0, 0);
 const MIN = 60_000;
@@ -116,7 +117,7 @@ describe('StatusManager subagentStallPass', () => {
     vi.useRealTimers();
     ledgerTesting.ledgers.clear();
     while (tempDirs.length > 0) {
-      await fs.rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+      await removeTempHome(tempDirs.pop()!).catch(() => {});
     }
   });
 
